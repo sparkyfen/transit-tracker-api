@@ -213,7 +213,18 @@ CREATE POLICY rls_trips
 ON trips
 USING (feed_code = current_setting('app.current_feed'));
 
-CREATE ROLE gtfs WITH 
+-- Roles are cluster-wide and can already exist (left behind by an earlier
+-- database, or created by whatever provisions the server), so create them only
+-- when missing, then set their attributes either way.
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'gtfs') THEN
+    CREATE ROLE gtfs;
+  END IF;
+END
+$$;
+
+ALTER ROLE gtfs WITH
   NOSUPERUSER
   NOCREATEDB
   NOCREATEROLE
@@ -235,7 +246,15 @@ GRANT INSERT, REFERENCES, TRUNCATE, TRIGGER, UPDATE, SELECT, DELETE ON TABLE pub
 GRANT INSERT, REFERENCES, TRUNCATE, TRIGGER, UPDATE, SELECT, DELETE ON TABLE public.trips TO gtfs;
 ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT INSERT, REFERENCES, TRUNCATE, TRIGGER, UPDATE, SELECT, DELETE ON TABLES TO gtfs;
 
-CREATE ROLE gtfs_import WITH 
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'gtfs_import') THEN
+    CREATE ROLE gtfs_import;
+  END IF;
+END
+$$;
+
+ALTER ROLE gtfs_import WITH
   NOSUPERUSER
   NOCREATEDB
   NOCREATEROLE

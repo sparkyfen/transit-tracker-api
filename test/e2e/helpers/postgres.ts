@@ -26,7 +26,13 @@ async function runCmd(
   })
 }
 
-export async function setupTestDatabase() {
+export async function setupTestDatabase(
+  options: {
+    // Runs against the server's `postgres` database before the migrations,
+    // for tests that need cluster state (such as roles) to exist up front.
+    beforeMigrate?: (adminUrl: URL) => Promise<void>
+  } = {},
+) {
   const postgresContainer = await new PostgreSqlContainer(
     "postgres:13.3-alpine",
   )
@@ -34,6 +40,12 @@ export async function setupTestDatabase() {
     .withUsername("postgres")
     .withPassword("postgres")
     .start()
+
+  if (options.beforeMigrate) {
+    const adminUrl = new URL(postgresContainer.getConnectionUri())
+    adminUrl.searchParams.set("sslmode", "disable")
+    await options.beforeMigrate(adminUrl)
+  }
 
   const connectionUrl = new URL(postgresContainer.getConnectionUri())
   connectionUrl.pathname = "/gtfs"
