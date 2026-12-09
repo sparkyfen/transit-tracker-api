@@ -41,19 +41,26 @@ export async function setupTestDatabase(
     .withPassword("postgres")
     .start()
 
-  if (options.beforeMigrate) {
-    const adminUrl = new URL(postgresContainer.getConnectionUri())
-    adminUrl.searchParams.set("sslmode", "disable")
-    await options.beforeMigrate(adminUrl)
-  }
-
   const connectionUrl = new URL(postgresContainer.getConnectionUri())
   connectionUrl.pathname = "/gtfs"
   connectionUrl.searchParams.set("sslmode", "disable")
 
-  await runCmd(`pnpm gtfs:db:migrate`, {
-    DATABASE_URL: connectionUrl.toString(),
-  })
+  // The caller only gets the container to stop once setup succeeds, so a
+  // failed setup stops it here instead of leaving it running.
+  try {
+    if (options.beforeMigrate) {
+      const adminUrl = new URL(postgresContainer.getConnectionUri())
+      adminUrl.searchParams.set("sslmode", "disable")
+      await options.beforeMigrate(adminUrl)
+    }
+
+    await runCmd(`pnpm gtfs:db:migrate`, {
+      DATABASE_URL: connectionUrl.toString(),
+    })
+  } catch (error) {
+    await postgresContainer.stop()
+    throw error
+  }
 
   return {
     connectionUrl,
