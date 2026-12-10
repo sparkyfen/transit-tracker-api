@@ -1,7 +1,13 @@
-import { BadRequestException, NotFoundException } from "@nestjs/common"
+import { Logger } from "@nestjs/common"
 import * as Sentry from "@sentry/node"
 import * as turf from "@turf/turf"
 import { BBox } from "geojson"
+import {
+  AllFeedsFailedError,
+  FeedProviderNotFoundError,
+  InvalidGlobalIdError,
+  MismatchedFeedCodeError,
+} from "./feed.errors"
 import { FeedService } from "./feed.service"
 import {
   FeedProvider,
@@ -14,6 +20,8 @@ import {
 type GlobalId = `${string}:${string}`
 
 export class AllFeedsService implements FeedProvider {
+  private readonly logger = new Logger(AllFeedsService.name)
+
   constructor(private readonly feedService: FeedService) {}
 
   private onAllProviders<T>(
@@ -25,6 +33,10 @@ export class AllFeedsService implements FeedProvider {
     )
   }
 
+  /**
+   * @throws {InvalidGlobalIdError} When the ID is not a `feedCode:id` pair.
+   * @throws {FeedProviderNotFoundError} When no provider is registered for the feed code.
+   */
   private fromGlobalId(id: string): {
     feedProvider: FeedProvider
     feedCode: string
@@ -33,12 +45,12 @@ export class AllFeedsService implements FeedProvider {
     const [feedCode, ...rest] = id.split(":")
     const idWithoutFeed = rest.join(":")
     if (!feedCode || !idWithoutFeed) {
-      throw new BadRequestException(`Invalid global ID: ${id}`)
+      throw new InvalidGlobalIdError(id)
     }
 
     const provider = this.feedService.getFeedProvider(feedCode)
     if (!provider) {
-      throw new NotFoundException(`No provider found for feed code ${feedCode}`)
+      throw new FeedProviderNotFoundError(feedCode)
     }
 
     return { feedCode, feedProvider: provider, id: idWithoutFeed }
@@ -52,6 +64,7 @@ export class AllFeedsService implements FeedProvider {
     return Promise.resolve()
   }
 
+  /** @throws {MismatchedFeedCodeError} When a route and its stop come from different feeds. */
   async getUpcomingTripsForRoutesAtStops(
     routeStops: RouteAtStop[],
   ): Promise<TripStop[]> {
@@ -66,9 +79,7 @@ export class AllFeedsService implements FeedProvider {
         )
 
         if (stopIdFeedCode !== routeIdFeedCode) {
-          throw new BadRequestException(
-            `Route and stop IDs must have the same feed code: ${routeStop.routeId} and ${routeStop.stopId}`,
-          )
+          throw new MismatchedFeedCodeError(routeStop.routeId, routeStop.stopId)
         }
 
         const feedCode = stopIdFeedCode
@@ -90,9 +101,7 @@ export class AllFeedsService implements FeedProvider {
       Object.entries(routeStopsByFeed).map(async ([feedCode, routeStops]) => {
         const provider = this.feedService.getFeedProvider(feedCode)
         if (!provider) {
-          throw new NotFoundException(
-            `No provider found for feed code ${feedCode}`,
-          )
+          throw new FeedProviderNotFoundError(feedCode)
         }
 
         const result = await Sentry.startSpan(
@@ -153,7 +162,7 @@ export class AllFeedsService implements FeedProvider {
     const providersInBounds =
       await this.feedService.getFeedProvidersInBounds(bbox)
 
-    return Promise.all(
+    const results = await Promise.allSettled(
       providersInBounds.map(async ({ feedCode, provider }) => {
         const stops = await provider.getStopsInArea(bbox)
         return stops.map((stop) => ({
@@ -161,7 +170,29 @@ export class AllFeedsService implements FeedProvider {
           stopId: this.toGlobalId(feedCode, stop.stopId),
         }))
       }),
-    ).then((results) => results.flat())
+    )
+
+    const failedFeedCodes: string[] = []
+    results.forEach((result, index) => {
+      if (result.status === "rejected") {
+        const { feedCode } = providersInBounds[index]
+        failedFeedCodes.push(feedCode)
+        this.logger.warn(
+          `Failed to get stops in area for feed "${feedCode}": ${result.reason}`,
+        )
+      }
+    })
+
+    if (
+      providersInBounds.length > 0 &&
+      failedFeedCodes.length === providersInBounds.length
+    ) {
+      throw new AllFeedsFailedError(failedFeedCodes)
+    }
+
+    return results.flatMap((result) =>
+      result.status === "fulfilled" ? result.value : [],
+    )
   }
 
   async getAgencyBounds(): Promise<BBox> {

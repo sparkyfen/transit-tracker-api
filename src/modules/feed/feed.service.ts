@@ -4,6 +4,7 @@ import * as turf from "@turf/turf"
 import fs from "fs/promises"
 import { BBox, Feature, Polygon } from "geojson"
 import * as yaml from "js-yaml"
+import { env } from "src/env"
 import {
   FeedContext,
   FeedProvider,
@@ -12,6 +13,7 @@ import z from "zod"
 import { fromError } from "zod-validation-error"
 import { AllFeedsService } from "./all-feeds.service"
 import { ProviderKey } from "./decorators/feed-provider.decorator"
+import { FeedNotFoundError, FeedProviderNotFoundError } from "./feed.errors"
 
 export const FeedConfigSchema = z
   .object({
@@ -22,6 +24,10 @@ export const FeedConfigSchema = z
   .catchall(z.unknown())
 
 export type FeedConfig = z.infer<typeof FeedConfigSchema>
+
+type FeedProviderConstructor = Type<FeedProvider> & {
+  validateConfig?: <T>(config: any) => T
+}
 
 @Injectable()
 export class FeedService implements OnModuleInit {
@@ -45,12 +51,13 @@ export class FeedService implements OnModuleInit {
   }
 
   private async loadConfig(): Promise<{ [key: string]: FeedConfig }> {
-    if (process.env.FEEDS_CONFIG) {
+    const feedsConfig = env.string("FEEDS_CONFIG")
+    if (feedsConfig) {
       this.logger.verbose(
         "Loading feeds from FEEDS_CONFIG environment variable",
       )
 
-      const parsedYaml = yaml.load(process.env.FEEDS_CONFIG) as any
+      const parsedYaml = yaml.load(feedsConfig) as any
       return parsedYaml["feeds"]
     }
 
@@ -62,7 +69,7 @@ export class FeedService implements OnModuleInit {
   }
 
   private getRegisteredProviders() {
-    const registeredProviders: { [key: string]: Type<FeedProvider> } =
+    const registeredProviders: { [key: string]: FeedProviderConstructor } =
       Object.fromEntries(
         this.discoveryService
           .getProviders({
@@ -70,7 +77,7 @@ export class FeedService implements OnModuleInit {
           })
           .map((item) => [
             this.discoveryService.getMetadataByDecorator(ProviderKey, item),
-            item.metatype as Type<FeedProvider>,
+            item.metatype as FeedProviderConstructor,
           ]),
       )
 
@@ -109,20 +116,26 @@ export class FeedService implements OnModuleInit {
             `Initializing feed "${feedName}" with provider ${providerType.name}`,
           )
 
-          const contextId = ContextIdFactory.create()
-          this.moduleRef.registerRequestByContextId<FeedContext>(
-            {
-              feedCode: feedName,
-              config: config[key],
-            },
-            contextId,
-          )
+          let feedConfig: any = config[key]
+          if (providerType.validateConfig) {
+            try {
+              feedConfig = providerType.validateConfig(config[key])
+            } catch (e: any) {
+              this.logger.error(
+                `Configuration validation failed for feed "${feedName}" with provider ${providerType.name}: ${e.message}`,
+                e.stack,
+              )
+              break
+            }
+          }
 
           let provider: FeedProvider
           try {
-            provider = await this.moduleRef.resolve(providerType, contextId, {
-              strict: false,
-            })
+            provider = await this.instantiateFeedProvider(
+              providerType,
+              feedName,
+              feedConfig,
+            )
           } catch (e: any) {
             this.logger.error(
               `Error initializing feed "${feedName}" with provider ${providerType.name}: ${e.message}`,
@@ -136,6 +149,25 @@ export class FeedService implements OnModuleInit {
         }
       }
     }
+  }
+
+  /**
+   * Resolves a feed provider in its own durable DI context, seeded with the
+   * feed's config. Each feed gets an isolated singleton dependency tree; the
+   * seeded context is read back through the FEED_CONTEXT token.
+   */
+  private async instantiateFeedProvider(
+    providerType: FeedProviderConstructor,
+    feedCode: string,
+    config: unknown,
+  ): Promise<FeedProvider> {
+    const contextId = ContextIdFactory.create()
+    this.moduleRef.registerRequestByContextId<FeedContext>(
+      { feedCode, config },
+      contextId,
+    )
+
+    return this.moduleRef.resolve(providerType, contextId, { strict: false })
   }
 
   getAllFeeds(): { [key: string]: FeedConfig } {
@@ -156,10 +188,14 @@ export class FeedService implements OnModuleInit {
     ) as T[]
   }
 
+  /**
+   * @throws {FeedNotFoundError} When no feed is configured with that name.
+   * @throws {FeedProviderNotFoundError} When the feed has no provider to derive bounds from.
+   */
   async getServiceArea(feedName: string): Promise<Feature<Polygon>> {
     const config = this.feeds[feedName]
     if (!config) {
-      throw new Error(`Feed "${feedName}" not found`)
+      throw new FeedNotFoundError(feedName)
     }
 
     if (config.serviceArea) {
@@ -168,7 +204,7 @@ export class FeedService implements OnModuleInit {
 
     const provider = this.getFeedProvider(feedName)
     if (!provider) {
-      throw new Error(`Feed provider for "${feedName}" not found`)
+      throw new FeedProviderNotFoundError(feedName)
     }
 
     if (!provider.getAgencyBounds) {
@@ -179,7 +215,7 @@ export class FeedService implements OnModuleInit {
     }
 
     const agencyBounds = await provider.getAgencyBounds()
-    return turf.bboxPolygon(agencyBounds)
+    return turf.bboxPolygon(agencyBounds as BBox)
   }
 
   async getFeedProvidersInBounds(targetBbox: BBox): Promise<
@@ -188,23 +224,32 @@ export class FeedService implements OnModuleInit {
       provider: FeedProvider
     }[]
   > {
-    const providersInBounds = await Promise.all(
-      Array.from(this.feedProviders.entries()).map(
-        async ([feedCode, provider]) => {
-          const serviceArea = await this.getServiceArea(feedCode)
+    const providers = Array.from(this.feedProviders.entries())
 
-          if (
-            serviceArea &&
-            turf.booleanIntersects(serviceArea, turf.bboxPolygon(targetBbox))
-          ) {
-            return { feedCode, provider }
-          }
+    const providersInBounds = await Promise.allSettled(
+      providers.map(async ([feedCode, provider]) => {
+        const serviceArea = await this.getServiceArea(feedCode)
 
-          return null
-        },
-      ),
+        if (
+          serviceArea &&
+          turf.booleanIntersects(serviceArea, turf.bboxPolygon(targetBbox))
+        ) {
+          return { feedCode, provider }
+        }
+
+        return null
+      }),
     )
 
-    return providersInBounds.filter((e) => e !== null)
+    return providersInBounds.flatMap((result, index) => {
+      if (result.status === "rejected") {
+        this.logger.warn(
+          `Failed to get service area for feed "${providers[index][0]}": ${result.reason}`,
+        )
+        return []
+      }
+
+      return result.value ?? []
+    })
   }
 }

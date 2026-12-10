@@ -26,7 +26,9 @@ describe("GtfsSyncService sync lock", () => {
   }
 
   it("takes the lock when no other sync holds it", async () => {
-    const query = vi.fn().mockResolvedValue({ rows: [{ reclaimed: false }], rowCount: 1 })
+    const query = vi
+      .fn()
+      .mockResolvedValue({ rows: [{ reclaimed: false }], rowCount: 1 })
     const service = makeService(query)
 
     await expect(obtain(service)).resolves.toBeUndefined()
@@ -38,7 +40,9 @@ describe("GtfsSyncService sync lock", () => {
   })
 
   it("reclaims a lock left behind by a dead sync", async () => {
-    const query = vi.fn().mockResolvedValue({ rows: [{ reclaimed: true }], rowCount: 1 })
+    const query = vi
+      .fn()
+      .mockResolvedValue({ rows: [{ reclaimed: true }], rowCount: 1 })
     const service = makeService(query)
 
     await expect(obtain(service)).resolves.toBeUndefined()
@@ -59,7 +63,9 @@ describe("GtfsSyncService sync lock", () => {
   it("decides staleness in the database, not in the process", async () => {
     // Two syncs racing must not both conclude the lock is stale, so the
     // takeover has to be one statement rather than a read then a write.
-    const query = vi.fn().mockResolvedValue({ rows: [{ reclaimed: true }], rowCount: 1 })
+    const query = vi
+      .fn()
+      .mockResolvedValue({ rows: [{ reclaimed: true }], rowCount: 1 })
     const service = makeService(query)
 
     await obtain(service)

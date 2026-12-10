@@ -1,8 +1,9 @@
-import { Inject, Logger } from "@nestjs/common"
-import { REQUEST } from "@nestjs/core"
+import { Inject } from "@nestjs/common"
 import { BBox } from "geojson"
 import { transit_realtime as GtfsRt } from "gtfs-realtime-bindings"
 import ms from "ms"
+import { PinoLogger } from "nestjs-pino"
+import { DateTimeService } from "src/modules/datetime/datetime.service"
 import type {
   FeedContext,
   FeedProvider,
@@ -12,13 +13,19 @@ import type {
   SyncOptions,
   TripStop,
 } from "src/modules/feed/interfaces/feed-provider.interface"
+import { DeepReadonly } from "ts-essentials"
 import { RegisterFeedProvider } from "../../decorators/feed-provider.decorator"
-import { FeedCacheService } from "../feed-cache/feed-cache.service"
-import { type GtfsConfig } from "./config"
-import { GTFS_CONFIG } from "./const"
+import { FEED_CONTEXT } from "../../feed-context"
+import { StopNotFoundError } from "../../feed.errors"
+import {
+  cacheKeyFromParts,
+  FeedCacheService,
+} from "../feed-cache/feed-cache.service"
+import { GtfsConfigSchema, type GtfsConfig } from "./config"
 import { GtfsDbService } from "./gtfs-db.service"
 import { GtfsMetricsService } from "./gtfs-metrics.service"
 import { GtfsRealtimeService } from "./gtfs-realtime.service"
+import { FeedNeverSyncedError } from "./gtfs.errors"
 import { getFeedInfo } from "./queries/get-feed-info.queries"
 import { getStopBounds } from "./queries/get-stop-bounds.queries"
 import { getStop } from "./queries/get-stop.queries"
@@ -39,33 +46,41 @@ const StopTimeScheduleRelationship =
 
 type ITripUpdate = GtfsRt.ITripUpdate
 
+const SECONDS_PER_DAY = 24 * 60 * 60
+
 @RegisterFeedProvider("gtfs")
 export class GtfsService implements FeedProvider {
-  private logger = new Logger(GtfsService.name)
   private feedCode: string
+  private config: GtfsConfig
 
   constructor(
-    @Inject(REQUEST) { feedCode }: FeedContext<GtfsConfig>,
-    @Inject(GTFS_CONFIG) private readonly config: GtfsConfig,
+    @Inject(FEED_CONTEXT) { feedCode, config }: FeedContext<GtfsConfig>,
     private readonly cache: FeedCacheService,
     private readonly db: GtfsDbService,
     private readonly syncService: GtfsSyncService,
     private readonly realtimeService: GtfsRealtimeService,
     private readonly metricsService: GtfsMetricsService,
+    private readonly dateTime: DateTimeService,
+    private readonly logger: PinoLogger,
   ) {
     this.feedCode = feedCode
-    this.logger = new Logger(`${GtfsService.name}[${feedCode}]`)
+    this.config = config
+    this.logger.setContext(`${GtfsService.name}[${feedCode}]`)
     this.metricsService.activate()
+  }
+
+  static validateConfig(config: any): GtfsConfig {
+    return GtfsConfigSchema.parse(config)
   }
 
   async healthCheck(): Promise<void> {
     const result = await this.syncService.hasEverSynced()
     if (!result) {
-      throw new Error("GTFS feed has never been synced")
+      throw new FeedNeverSyncedError(this.feedCode)
     }
   }
 
-  async getAgencyBounds(): Promise<BBox> {
+  async getAgencyBounds(): Promise<DeepReadonly<BBox>> {
     return this.cache.cached(
       "agencyBounds",
       async () => {
@@ -86,22 +101,31 @@ export class GtfsService implements FeedProvider {
     return this.syncService.import(opts)
   }
 
-  async getLastSync(): Promise<Date> {
-    return new Date(
-      await this.cache.cached(
-        "lastSync",
-        async () => {
-          const [metadata] = await getImportMetadata.run(
-            {
-              feedCode: this.feedCode,
-            },
-            this.db,
-          )
-          return metadata.imported_at
-        },
-        ms("5m"),
-      ),
+  async getLastSync(): Promise<Date | null> {
+    const importedAt = await this.cache.cached(
+      "lastSync",
+      async () => {
+        const [metadata] = await getImportMetadata.run(
+          {
+            feedCode: this.feedCode,
+          },
+          this.db,
+        )
+
+        if (!metadata) {
+          return null
+        }
+
+        return metadata.imported_at
+      },
+      ms("5m"),
     )
+
+    if (!importedAt) {
+      return null
+    }
+
+    return new Date(importedAt)
   }
 
   async getMetadata(): Promise<Record<string, any>> {
@@ -157,24 +181,28 @@ export class GtfsService implements FeedProvider {
     routeId: string,
     stopId: string,
     dayOffset: number,
-  ): Promise<IGetScheduleForRouteAtStopResult[]> {
-    const now = Date.now()
+  ): Promise<ReadonlyArray<DeepReadonly<IGetScheduleForRouteAtStopResult>>> {
+    const now = this.dateTime.now().getTime()
 
     const dateKey = new Date(now)
     dateKey.setDate(dateKey.getDate() + dayOffset)
     dateKey.setHours(12 % (dateKey.getHours() + 1), 0, 0, 0)
 
-    const cacheKey = `schedule-${routeId}-${stopId}-${dateKey.getTime()}`
+    const cacheKey = cacheKeyFromParts(
+      "schedule",
+      routeId,
+      stopId,
+      dateKey.getTime(),
+    )
     return this.cache.cached(
       cacheKey,
       async () => {
-        const interval = `${dayOffset} days`
         const result = await getScheduleForRouteAtStop.run(
           {
-            nowUnixTime: Date.now() / 1000,
+            nowUnixTime: this.dateTime.now().getTime() / 1000,
             routeId,
             stopId,
-            offset: interval,
+            dayOffset,
           },
           this.db,
         )
@@ -185,7 +213,7 @@ export class GtfsService implements FeedProvider {
     )
   }
 
-  async listStops(): Promise<Stop[]> {
+  async listStops(): Promise<ReadonlyArray<DeepReadonly<Stop>>> {
     return this.cache.cached(
       "stops",
       async () => {
@@ -229,20 +257,26 @@ export class GtfsService implements FeedProvider {
     return this.cache.cached(
       `stop-${stopId}`,
       async () => {
-        const stop = await getStop.run({ stopId }, this.db)
+        const [stop] = await getStop.run({ stopId }, this.db)
+        if (!stop) {
+          throw new StopNotFoundError(stopId)
+        }
+
         return {
-          stopId: stop[0].stop_id,
-          stopCode: stop[0].stop_code,
-          name: stop[0].stop_name ?? "Unnamed Stop",
-          lat: stop[0].stop_lat ?? 0,
-          lon: stop[0].stop_lon ?? 0,
+          stopId: stop.stop_id,
+          stopCode: stop.stop_code,
+          name: stop.stop_name ?? "Unnamed Stop",
+          lat: stop.stop_lat ?? 0,
+          lon: stop.stop_lon ?? 0,
         }
       },
       ms("24h"),
     )
   }
 
-  async getRoutesForStop(stopId: string): Promise<StopRoute[]> {
+  async getRoutesForStop(
+    stopId: string,
+  ): Promise<ReadonlyArray<DeepReadonly<StopRoute>>> {
     return this.cache.cached(
       `routesForStop-${stopId}`,
       async () => {
@@ -255,7 +289,7 @@ export class GtfsService implements FeedProvider {
 
         return routes.map<StopRoute>((route) => ({
           routeId: route.route_id,
-          color: route.route_color?.replaceAll("#", "") ?? null,
+          color: route.route_color?.replaceAll("#", "").trim() || null,
           name:
             (!route.route_short_name || route.route_short_name.trim() === ""
               ? route.route_long_name
@@ -274,27 +308,58 @@ export class GtfsService implements FeedProvider {
     )
   }
 
+  /**
+   * How many service days before today can still have trips running. A stop
+   * time of 24:00:00 or later belongs to an earlier service day, so a feed
+   * whose trips run past 48:00:00 needs more than one day.
+   */
+  private async getServiceDaysToLookBack(): Promise<number> {
+    return this.cache.cached(
+      "serviceDaysToLookBack",
+      async () => {
+        const [metadata] = await getImportMetadata.run(
+          { feedCode: this.feedCode },
+          this.db,
+        )
+
+        const maxStopTimeSeconds = metadata?.max_stop_time_seconds ?? 0
+        return Math.max(1, Math.floor(maxStopTimeSeconds / SECONDS_PER_DAY))
+      },
+      ms("5m"),
+    )
+  }
+
   async getUpcomingTripsForRoutesAtStops(
     routes: RouteAtStop[],
   ): Promise<TripStop[]> {
-    const scheduleDates = [-1, 0, 1]
-    const now = Date.now()
+    const serviceDaysToLookBack = await this.getServiceDaysToLookBack()
+    const scheduleDates = Array.from(
+      { length: serviceDaysToLookBack + 2 },
+      (_, index) => index - serviceDaysToLookBack,
+    )
+
+    const now = this.dateTime.now().getTime()
 
     const uniqueRouteIds = Array.from(new Set(routes.map((r) => r.routeId)))
 
-    let tripUpdates: ITripUpdate[] = []
+    let tripUpdates: ReadonlyArray<DeepReadonly<ITripUpdate>> = []
     try {
       tripUpdates = await this.realtimeService.getTripUpdates(uniqueRouteIds)
     } catch (e: any) {
       this.logger.warn(
-        `Failed to fetch trip updates; using schedule: ${e.message}\n${e.stack}`,
+        { err: e, routeIds: uniqueRouteIds },
+        "Failed to fetch trip updates; using schedule",
       )
     }
+
+    const tripUpdateIndex =
+      this.realtimeService.buildTripUpdateIndex(tripUpdates)
 
     const tripStops: TripStop[] = []
     // Tracks each pushed TripStop's bucket key (`${routeId}|${stopId}|${start_date}`)
     // so we can assign tripsRemainingToday after all scheduleDates have been processed.
     const tripStopBucketKeys: string[] = []
+    const seenTrips = new Set<string>()
 
     for (const scheduleDate of scheduleDates) {
       const staticTrips = (
@@ -306,8 +371,11 @@ export class GtfsService implements FeedProvider {
       ).flat()
 
       staticTrips.forEach((staticTrip) => {
-        const { tripUpdate, stopTimeUpdate } =
-          this.realtimeService.matchTripToTripUpdate(staticTrip, tripUpdates)
+        const { tripUpdate, stopTimeUpdate, vehicle } =
+          this.realtimeService.matchTripToTripUpdate(
+            staticTrip,
+            tripUpdateIndex,
+          )
 
         const { arrivalTime, departureTime, isRealtime, delaySeconds } =
           this.realtimeService.resolveTripTimes(staticTrip, stopTimeUpdate)
@@ -347,24 +415,20 @@ export class GtfsService implements FeedProvider {
           }
         }
 
-        if (
-          tripStops.some(
-            (ts) =>
-              ts.tripId === staticTrip.trip_id &&
-              ts.arrivalTime === arrivalTime &&
-              ts.departureTime === departureTime,
-          )
-        ) {
-          // Don't add duplicate trip
+        const dedupKey = `${staticTrip.trip_id}-${arrivalTime.getTime()}-${departureTime.getTime()}`
+        if (seenTrips.has(dedupKey)) {
           return
         }
+        seenTrips.add(dedupKey)
 
         tripStops.push({
           tripId: staticTrip.trip_id,
           routeId: staticTrip.route_id,
           stopId: staticTrip.stop_id,
           routeName: staticTrip.route_name ?? "Unnamed Route",
-          routeColor: staticTrip.route_color?.replaceAll("#", "") ?? null,
+          routeColor:
+            staticTrip.route_color?.replaceAll("#", "").trim() || null,
+          directionId: staticTrip.direction_id,
           headsign: staticTrip.stop_headsign
             ? this.removeRouteNameFromHeadsign(
                 staticTrip.route_name,
@@ -374,6 +438,7 @@ export class GtfsService implements FeedProvider {
           stopName: staticTrip.stop_name ?? "Unnamed Stop",
           arrivalTime,
           departureTime,
+          vehicle: isRealtime ? vehicle : null,
           isRealtime,
           delaySeconds,
         })

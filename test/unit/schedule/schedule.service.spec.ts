@@ -1,5 +1,8 @@
+import * as Sentry from "@sentry/node"
 import { randomUUID } from "crypto"
+import { PinoLogger } from "nestjs-pino"
 import { firstValueFrom, Observable } from "rxjs"
+import { DateTimeService } from "src/modules/datetime/datetime.service"
 import { FeedService } from "src/modules/feed/feed.service"
 import {
   FeedProvider,
@@ -10,12 +13,18 @@ import { ScheduleOptions, ScheduleService } from "src/schedule/schedule.service"
 import { vi } from "vitest"
 import { mock, MockProxy } from "vitest-mock-extended"
 
+vi.mock("@sentry/node", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@sentry/node")>()
+  return { ...actual, withIsolationScope: vi.fn(actual.withIsolationScope) }
+})
+
 describe("ScheduleService", () => {
   let scheduleService: ScheduleService
 
   let mockFeedProvider: MockProxy<FeedProvider>
   let mockFeedService: MockProxy<FeedService>
   let mockMetricsService: MockProxy<ScheduleMetricsService>
+  let mockDateTimeService: MockProxy<DateTimeService>
 
   beforeEach(() => {
     mockFeedProvider = mock<FeedProvider>()
@@ -26,7 +35,15 @@ describe("ScheduleService", () => {
     mockFeedService = mock<FeedService>()
     mockFeedService.getFeedProvider.mockReturnValue(mockFeedProvider)
 
-    scheduleService = new ScheduleService(mockFeedService, mockMetricsService)
+    mockDateTimeService = mock<DateTimeService>()
+    mockDateTimeService.now.mockReturnValue(new Date())
+
+    scheduleService = new ScheduleService(
+      mockFeedService,
+      mockMetricsService,
+      mockDateTimeService,
+      mock<PinoLogger>(),
+    )
   })
 
   describe("getSchedule", () => {
@@ -166,6 +183,7 @@ describe("ScheduleService", () => {
         feedCode: "testFeed",
         routes: [
           { routeId: "route1", stopId: "stop1", offset: 0 },
+          { routeId: "route1", stopId: "stop2", offset: 0 },
           { routeId: "route2", stopId: "stop2", offset: 0 },
           { routeId: "route2", stopId: "stop3", offset: 0 },
         ],
@@ -174,9 +192,10 @@ describe("ScheduleService", () => {
       }
 
       const mockTripStops = [
-        ...makeMockTripStops("route1", "stop1", 2),
-        ...makeMockTripStops("route2", "stop2", 2),
-        ...makeMockTripStops("route2", "stop3", 2),
+        ...makeMockTripStops("route1", "stop1", 2, "0"),
+        ...makeMockTripStops("route1", "stop2", 2, "0"),
+        ...makeMockTripStops("route2", "stop2", 2, "0"),
+        ...makeMockTripStops("route2", "stop3", 2, "1"),
       ]
 
       mockFeedProvider.getUpcomingTripsForRoutesAtStops.mockResolvedValue(
@@ -210,12 +229,20 @@ describe("ScheduleService", () => {
         const mockTripStops = makeMockTripStops("route1", "stop1", 2)
 
         // First trip arrives in the past but departs in the future
-        mockTripStops[0].arrivalTime = new Date(Date.now() - 60000)
-        mockTripStops[0].departureTime = new Date(Date.now() + 30000)
+        mockTripStops[0].arrivalTime = new Date(
+          mockDateTimeService.now().getTime() - 60000,
+        )
+        mockTripStops[0].departureTime = new Date(
+          mockDateTimeService.now().getTime() + 30000,
+        )
 
         // Second trip both arrives *and* departs in the future
-        mockTripStops[1].arrivalTime = new Date(Date.now() + 60000)
-        mockTripStops[1].departureTime = new Date(Date.now() + 120000)
+        mockTripStops[1].arrivalTime = new Date(
+          mockDateTimeService.now().getTime() + 60000,
+        )
+        mockTripStops[1].departureTime = new Date(
+          mockDateTimeService.now().getTime() + 120000,
+        )
 
         mockFeedProvider.getUpcomingTripsForRoutesAtStops.mockResolvedValue(
           mockTripStops,
@@ -287,6 +314,29 @@ describe("ScheduleService", () => {
 
       // Assert
       expect(act).toThrow()
+    })
+
+    it("runs each poll within the provided isolation scope", () => {
+      // Arrange
+      const scheduleOptions: ScheduleOptions = {
+        feedCode: "testFeed",
+        routes: [{ routeId: "route1", stopId: "stop1", offset: 0 }],
+        limit: 5,
+      }
+      const isolationScope = new Sentry.Scope()
+
+      // Act
+      const subscription = scheduleService
+        .subscribeToSchedule(scheduleOptions, isolationScope)
+        .subscribe()
+
+      // Assert
+      expect(Sentry.withIsolationScope).toHaveBeenCalledWith(
+        isolationScope,
+        expect.any(Function),
+      )
+
+      subscription.unsubscribe()
     })
 
     it("emits an error if schedule retrieval fails", async () => {
@@ -464,6 +514,7 @@ describe("ScheduleService", () => {
     routeId: string,
     stopId: string,
     length: number,
+    directionId: string | null = null,
   ): TripStop[] {
     return Array.from({ length }, (_, i) => ({
       tripId: randomUUID(),
@@ -473,8 +524,10 @@ describe("ScheduleService", () => {
       routeColor: "#FFFFFF",
       stopName: `Stop ${stopId}`,
       headsign: `Headsign ${i}`,
+      directionId,
       arrivalTime: new Date(Date.now() + (i + 1) * 60000),
       departureTime: new Date(Date.now() + (i + 2) * 60000),
+      vehicle: null,
       isRealtime: false,
     }))
   }

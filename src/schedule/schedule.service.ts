@@ -1,18 +1,20 @@
-import { BadRequestException, Injectable, Logger } from "@nestjs/common"
+import { BadRequestException, Injectable } from "@nestjs/common"
 import { SentryTraced } from "@sentry/nestjs"
 import * as Sentry from "@sentry/node"
 import ms from "ms"
+import { InjectPinoLogger, PinoLogger } from "nestjs-pino"
 import {
   concat,
   defer,
   distinctUntilChanged,
+  exhaustMap,
   finalize,
   from,
-  mergeMap,
   Observable,
   share,
   timer,
 } from "rxjs"
+import { DateTimeService } from "src/modules/datetime/datetime.service"
 import { FeedService } from "src/modules/feed/feed.service"
 import type {
   FeedProvider,
@@ -28,13 +30,15 @@ export interface ScheduleTrip {
   stopId: string
   stopName: string
   headsign: string
+  directionId: string | null
   arrivalTime: number
   departureTime: number
+  vehicle: string | null
   isRealtime: boolean
-  remainingTrips?: number  // Number of trips remaining after this one for the same route/stop today
-  tripsRemainingToday?: number  // Trips remaining for the rest of the GTFS service day for the same route/stop. Set by GTFS-static providers; undefined when only realtime data is available.
-  delaySeconds?: number  // Seconds the realtime prediction differs from the static schedule. Positive = late, negative = early. Undefined when no realtime data is available.
-  walkingOffsetSeconds?: number  // Total offset that was applied to arrivalTime/departureTime when walkingFrom was provided in the subscription: the computed walking time plus any per-pair offset from routeStopPairs. Negative = time subtracted. Undefined when walkingFrom was not provided or the stop could not be resolved. Lets clients reconstruct the underlying arrival time (= arrivalTime - walkingOffsetSeconds).
+  remainingTrips?: number // Number of trips remaining after this one for the same route/stop today
+  tripsRemainingToday?: number // Trips remaining for the rest of the GTFS service day for the same route/stop. Set by GTFS-static providers; undefined when only realtime data is available.
+  delaySeconds?: number // Seconds the realtime prediction differs from the static schedule. Positive = late, negative = early. Undefined when no realtime data is available.
+  walkingOffsetSeconds?: number // Total offset that was applied to arrivalTime/departureTime when walkingFrom was provided in the subscription: the computed walking time plus any per-pair offset from routeStopPairs. Negative = time subtracted. Undefined when walkingFrom was not provided or the stop could not be resolved. Lets clients reconstruct the underlying arrival time (= arrivalTime - walkingOffsetSeconds).
 }
 
 export interface ScheduleUpdate {
@@ -106,11 +110,12 @@ export function effectiveOffsetSeconds(
 
 @Injectable()
 export class ScheduleService {
-  private readonly logger = new Logger(ScheduleService.name)
-
   constructor(
     private readonly feedService: FeedService,
     private readonly metricsService: ScheduleMetricsService,
+    private readonly dateTime: DateTimeService,
+    @InjectPinoLogger(ScheduleService.name)
+    private readonly logger: PinoLogger,
   ) {}
 
   @SentryTraced()
@@ -188,16 +193,19 @@ export class ScheduleService {
           walkingOffsetSeconds,
         }
       })
-      .filter((trip) => trip[sortKey] > Date.now() / 1000)
+      .filter((trip) => trip[sortKey] > this.dateTime.now().getTime() / 1000)
       .sort((a, b) => a[sortKey] - b[sortKey])
 
     // Calculate remaining trips for each route/stop combination
     // This counts how many trips come after the current one for the same route and stop
     trips = trips.map((trip, index) => {
-      const remainingTrips = trips.slice(index + 1).filter(
-        (laterTrip) =>
-          laterTrip.routeId === trip.routeId && laterTrip.stopId === trip.stopId
-      ).length
+      const remainingTrips = trips
+        .slice(index + 1)
+        .filter(
+          (laterTrip) =>
+            laterTrip.routeId === trip.routeId &&
+            laterTrip.stopId === trip.stopId,
+        ).length
 
       return {
         ...trip,
@@ -206,7 +214,8 @@ export class ScheduleService {
     })
 
     if (listMode === "nextPerRoute") {
-      const pairKey = (trip: ScheduleTrip) => `${trip.routeId}-${trip.stopId}`
+      const pairKey = (trip: ScheduleTrip) =>
+        `${trip.routeId}-${trip.directionId}`
 
       const pairs = new Set<string>(trips.map((trip) => pairKey(trip)))
 
@@ -272,39 +281,62 @@ export class ScheduleService {
 
   subscribeToSchedule(
     subscription: ScheduleOptions,
-  ): Observable<ScheduleUpdate | null> {
+    isolationScope?: Sentry.Scope,
+  ): Observable<ScheduleUpdate> {
     const feedProvider = this.getFeedProvider(subscription)
 
     return defer(() => {
-      this.logger.verbose(
-        `Subscribed to schedule updates: ${JSON.stringify(subscription)}`,
-      )
+      this.logger.trace({ subscription }, "Subscribed to schedule updates")
 
       this.metricsService.add(subscription)
 
       const initialDelay = Math.floor(Math.random() * 10000)
-      const jitter = Math.floor(Math.random() * 1000)
+      const jitter = Math.floor(Math.random() * 5000)
       const period = ms("30s") + jitter
 
+      // Run each poll within the connection's isolation scope so the HTTP-call
+      // breadcrumbs and trace belong to that connection, not the shared scope.
       const getTrips$ = defer(() =>
-        from(this.getUpcomingTrips(feedProvider, subscription)),
+        Sentry.withIsolationScope(isolationScope, () =>
+          from(this.getUpcomingTrips(feedProvider, subscription)),
+        ),
       )
 
       return concat(
         getTrips$,
-        timer(initialDelay, period).pipe(mergeMap(() => getTrips$)),
+        timer(initialDelay, period).pipe(exhaustMap(() => getTrips$)),
       ).pipe(
-        distinctUntilChanged(
-          (prev, curr) => JSON.stringify(prev) === JSON.stringify(curr),
-        ),
+        distinctUntilChanged(this.scheduleUpdatesAreEqual.bind(this)),
         finalize(() => {
-          this.logger.verbose(
-            `Unsubscribed from schedule updates: ${JSON.stringify(subscription)}`,
+          this.logger.trace(
+            { subscription },
+            "Unsubscribed from schedule updates",
           )
 
           this.metricsService.remove(subscription)
         }),
       )
     }).pipe(share())
+  }
+
+  private scheduleUpdatesAreEqual(
+    prev: ScheduleUpdate,
+    curr: ScheduleUpdate,
+  ): boolean {
+    const pt = prev.trips
+    const ct = curr.trips
+    if (pt.length !== ct.length) {
+      return false
+    }
+    for (let i = 0; i < pt.length; i++) {
+      if (
+        pt[i].tripId !== ct[i].tripId ||
+        pt[i].arrivalTime !== ct[i].arrivalTime ||
+        pt[i].departureTime !== ct[i].departureTime ||
+        pt[i].isRealtime !== ct[i].isRealtime
+      )
+        return false
+    }
+    return true
   }
 }

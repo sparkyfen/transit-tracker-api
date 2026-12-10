@@ -1,22 +1,27 @@
-import { Inject, Injectable, Logger } from "@nestjs/common"
-import { REQUEST } from "@nestjs/core"
+import { Inject, Injectable } from "@nestjs/common"
 import * as csv from "fast-csv"
 import * as fs from "fs"
+import { PinoLogger } from "nestjs-pino"
 import { tmpdir } from "node:os"
 import { pipeline } from "node:stream/promises"
 import * as path from "path"
 import { PoolClient } from "pg"
 import { from as copyFrom } from "pg-copy-streams"
-import { rimraf } from "rimraf"
+import { env } from "src/env"
+import { FEED_CONTEXT } from "../../../feed-context"
 import type {
   FeedContext,
   SyncOptions,
 } from "../../../interfaces/feed-provider.interface"
 import type { GtfsConfig } from "../config"
-import { GTFS_CONFIG } from "../const"
 import { GTFS_TABLES, GtfsDbService } from "../gtfs-db.service"
+import { FeedValidationError, SyncLockError } from "../gtfs.errors"
+import { CSV_PARSE_OPTIONS } from "./const"
+import { GtfsValidatorService } from "./gtfs-validator.service"
 import { SyncPostProcessor } from "./interface/sync-post-processor.interface"
 import { InterpolateEmptyStopTimesPostProcessor } from "./postprocessors/interpolate-stop-times"
+import { RecordMaxStopTimePostProcessor } from "./postprocessors/record-max-stop-time"
+import { VacuumTablesPostProcessor } from "./postprocessors/vacuum-tables"
 import { getImportMetadataCount } from "./queries/get-import-metadata-count.queries"
 import { getImportMetadata } from "./queries/get-import-metadata.queries"
 import { upsertImportMetadata } from "./queries/upsert-import-metadata.queries"
@@ -45,20 +50,22 @@ export const OBTAIN_SYNC_LOCK_SQL = `INSERT INTO sync_lock (feed_code) VALUES ($
 
 @Injectable()
 export class GtfsSyncService {
-  private readonly logger: Logger
   private readonly feedCode: string
   // Set only while this instance holds the lock, to the locked_at it wrote.
   private heldLockAt: string | null = null
+  private readonly config: GtfsConfig
 
   constructor(
-    @Inject(REQUEST) { feedCode }: FeedContext<GtfsConfig>,
-    @Inject(GTFS_CONFIG) private readonly config: GtfsConfig,
+    @Inject(FEED_CONTEXT) { feedCode, config }: FeedContext<GtfsConfig>,
     private readonly webResourceService: WebResourceService,
+    private readonly gtfsValidatorService: GtfsValidatorService,
     private readonly zipFileService: ZipFileService,
     private readonly db: GtfsDbService,
+    private readonly logger: PinoLogger,
   ) {
-    this.logger = new Logger(`${GtfsSyncService.name}[${feedCode}]`)
+    this.logger.setContext(`${GtfsSyncService.name}[${feedCode}]`)
     this.feedCode = feedCode
+    this.config = config
   }
 
   async hasEverSynced() {
@@ -72,7 +79,11 @@ export class GtfsSyncService {
   }
 
   private partitionOf(table: string) {
-    return `${table}__${this.feedCode}`
+    // Quote so feed codes containing hyphens (or other characters that aren't
+    // valid in unquoted SQL identifiers) don't break partition DDL/DML. All
+    // callers use this only as a SQL identifier, so the surrounding quotes
+    // are safe to bake in here.
+    return `"${table}__${this.feedCode}"`
   }
 
   private async createPartitions() {
@@ -118,21 +129,22 @@ export class GtfsSyncService {
   /** Returns true when the feed's data was actually replaced. */
   async import(opts?: SyncOptions): Promise<boolean> {
     const url = this.config.static.url
-    this.logger.log(
-      `Starting import of feed "${this.feedCode}" from URL ${url}`,
-    )
+    this.logger.info({ url }, "Starting import of feed")
 
     try {
       await this.obtainSyncLock()
     } catch (e: any) {
       if (opts?.force) {
         this.logger.warn(
-          `Could not obtain sync lock, but proceeding because force option was specified: ${e.message}`,
+          { err: e },
+          "Could not obtain sync lock, but proceeding because force option was specified",
         )
       } else {
         throw e
       }
     }
+
+    const directory = path.join(tmpdir(), "gtfs-import")
 
     try {
       const resourceMetadata =
@@ -141,29 +153,32 @@ export class GtfsSyncService {
           this.config.static.headers,
         )
 
-      this.logger.log(
-        `GTFS zip metadata: lastModified=${resourceMetadata.lastModified?.toISOString() ?? "null"} etag=${resourceMetadata.etag ?? "null"} hash=${resourceMetadata.hash ?? "null"}`,
+      this.logger.info(
+        {
+          lastModified: resourceMetadata.lastModified?.toISOString() ?? null,
+          etag: resourceMetadata.etag ?? null,
+          hash: resourceMetadata.hash ?? null,
+        },
+        "GTFS zip metadata",
       )
 
       if (!opts?.force) {
         const isNewer = await this.isResourceNewer(resourceMetadata)
         if (!isNewer) {
-          this.logger.log("Feed is not newer; import not required")
+          this.logger.info("Feed is not newer; import not required")
           return false
         }
       }
 
-      const directory = path.join(tmpdir(), "gtfs-import")
-
       if (fs.existsSync(directory)) {
-        await rimraf(directory)
+        await fs.promises.rm(directory, { recursive: true, force: true })
       }
 
       fs.mkdirSync(directory)
 
       const zipDirectory = path.join(directory, "gtfs")
 
-      this.logger.log(`Downloading and unzipping GTFS feed to ${zipDirectory}`)
+      this.logger.info(`Downloading and unzipping GTFS feed to ${zipDirectory}`)
 
       await this.zipFileService.downloadAndExtract(
         this.config.static,
@@ -172,10 +187,17 @@ export class GtfsSyncService {
 
       await this.createPartitions()
 
-      this.logger.log("Importing GTFS feed")
+      const validationResult =
+        await this.gtfsValidatorService.validateFeed(zipDirectory)
+
+      if (!validationResult.isValid) {
+        throw new FeedValidationError(validationResult.errors)
+      }
+
+      this.logger.info("Importing GTFS feed")
       await this.importFromDirectory(zipDirectory)
 
-      this.logger.log("Updating import metadata")
+      this.logger.info("Updating import metadata")
       await upsertImportMetadata.run(
         {
           etag: resourceMetadata.etag,
@@ -188,12 +210,12 @@ export class GtfsSyncService {
 
       await this.runPostProcessors()
 
-      this.logger.log("Cleaning up")
-      await rimraf(directory)
-
       return true
     } finally {
       await this.releaseSyncLock()
+
+      this.logger.info("Cleaning up")
+      await fs.promises.rm(directory, { recursive: true, force: true })
     }
   }
 
@@ -206,15 +228,13 @@ export class GtfsSyncService {
         STALE_SYNC_LOCK_SECONDS,
       ])
     } catch (e: any) {
-      throw new Error(
-        `Could not obtain sync lock for feed ${this.feedCode}: ${e.message}`,
-      )
+      throw new SyncLockError(this.feedCode, e.message)
     }
 
     if (result.rowCount === 0) {
-      throw new Error(
-        `Could not obtain sync lock for feed ${this.feedCode}: ` +
-          `a sync started less than ${STALE_SYNC_LOCK_SECONDS}s ago is still holding it`,
+      throw new SyncLockError(
+        this.feedCode,
+        `a sync started less than ${STALE_SYNC_LOCK_SECONDS}s ago is still holding it`,
       )
     }
 
@@ -258,7 +278,7 @@ export class GtfsSyncService {
       await client.query("SET LOCAL ROLE gtfs_import")
 
       for (const table of GTFS_TABLES) {
-        this.logger.log(`Deleting existing data from ${table}`)
+        this.logger.info(`Deleting existing data from ${table}`)
         await client.query(`TRUNCATE ONLY ${this.partitionOf(table)}`)
       }
 
@@ -278,21 +298,23 @@ export class GtfsSyncService {
         path.join(directory, "frequencies.txt"),
       )
 
-      this.logger.log("Committing changes to database")
+      this.logger.info("Committing changes to database")
     })
 
-    this.logger.log("Import done")
+    this.logger.info("Import done")
   }
 
   private async runPostProcessors() {
-    this.logger.log("Running post-processing tasks")
+    this.logger.info("Running post-processing tasks")
 
     const postProcessors: SyncPostProcessor[] = [
       new InterpolateEmptyStopTimesPostProcessor(),
+      new RecordMaxStopTimePostProcessor(),
+      new VacuumTablesPostProcessor(),
     ]
 
     for (const processor of postProcessors) {
-      this.logger.log(`Running ${processor.constructor.name}`)
+      this.logger.info(`Running ${processor.constructor.name}`)
       await processor.process(this.db, {
         feedCode: this.feedCode,
         config: this.config,
@@ -317,11 +339,14 @@ export class GtfsSyncService {
     mapRow: (row: any) => any,
   ): Promise<void> {
     if (!fs.existsSync(filePath)) {
-      this.logger.warn(`Skipping ${path.basename(filePath)}; file not found`)
+      this.logger.warn(
+        { file: path.basename(filePath) },
+        "Skipping table; file not found",
+      )
       return Promise.resolve()
     }
 
-    this.logger.log(`Importing ${tableName}`)
+    this.logger.info(`Importing ${tableName}`)
 
     const outputRow = (row: any) =>
       this.flushEmptyStrings({
@@ -329,7 +354,7 @@ export class GtfsSyncService {
         ...mapRow(row),
       })
 
-    if (process.env.GTFS_IMPORT_METHOD === "insert") {
+    if (env.string("GTFS_IMPORT_METHOD") === "insert") {
       await this.importGtfsWithInsert(client, tableName, filePath, outputRow)
     } else {
       await this.importGtfsWithCopy(client, tableName, filePath, outputRow)
@@ -349,50 +374,41 @@ export class GtfsSyncService {
       ),
     )
 
-    const outputCsv = fs
-      .createReadStream(filePath)
-      .pipe(
-        csv.parse({
-          headers: true,
-          ltrim: true,
-          ignoreEmpty: true,
-        }),
-      )
-      .pipe(
-        csv.format({
-          headers: true,
-          transform: mapRow,
-        }),
-      )
-
     let importedRows = 0
     let lastLoggedCount = 0
-    let lastLoggedAt = Date.now()
+    let lastLoggedAt = performance.now()
     const logStatus = () => {
       if (importedRows === lastLoggedCount) {
         return
       }
 
       const rate = Math.floor(
-        (importedRows - lastLoggedCount) / ((Date.now() - lastLoggedAt) / 1000),
+        (importedRows - lastLoggedCount) /
+          ((performance.now() - lastLoggedAt) / 1000),
       )
 
-      this.logger.log(
+      this.logger.info(
+        { tableName, rows: importedRows, rowsPerSecond: rate },
         `Imported ${importedRows.toLocaleString()} ${tableName} rows (${rate.toLocaleString()} rows/s)`,
       )
 
       lastLoggedCount = importedRows
-      lastLoggedAt = Date.now()
+      lastLoggedAt = performance.now()
     }
 
-    let statusUpdateInterval: NodeJS.Timeout = setInterval(
+    const statusUpdateInterval: NodeJS.Timeout = setInterval(
       logStatus.bind(this),
       1000,
     )
 
     try {
       await pipeline(
-        outputCsv,
+        fs.createReadStream(filePath),
+        csv.parse(CSV_PARSE_OPTIONS),
+        csv.format({
+          headers: true,
+          transform: mapRow,
+        }),
         async function* (source) {
           for await (const chunk of source) {
             const rows = chunk.toString().split("\n").length - 1
@@ -415,43 +431,45 @@ export class GtfsSyncService {
     filePath: string,
     mapRow: (row: any) => any,
   ) {
-    const batchSize = process.env.GTFS_IMPORT_BATCH_SIZE
-      ? parseInt(process.env.GTFS_IMPORT_BATCH_SIZE)
-      : 5000
-
-    if (isNaN(batchSize)) {
-      throw new Error("GTFS_IMPORT_BATCH_SIZE must be a number")
-    }
+    const batchSize = env.int("GTFS_IMPORT_BATCH_SIZE", 5000)
 
     let completedRows = 0
     const insertRows = async (rows: any[]) => {
-      this.logger.log(
+      this.logger.info(
+        {
+          tableName,
+          rows: rows.length,
+          fromRow: completedRows,
+          toRow: completedRows + rows.length,
+        },
         `Inserting ${rows.length.toLocaleString()} ${tableName} rows ${completedRows.toLocaleString()} - ${(completedRows + rows.length).toLocaleString()}`,
       )
 
-      for (const row of rows) {
-        const columns = Object.keys(row)
-        const values = columns.map((column) => row[column])
-        await client.query(
-          `INSERT INTO ${this.partitionOf(tableName)} (${columns.join(",")}) VALUES (${values
-            .map((_, i) => `$${i + 1}`)
-            .join(",")})`,
-          values,
+      const columns = Object.keys(rows[0])
+      const valuePlaceholders: string[] = []
+      const allValues: any[] = []
+
+      for (let i = 0; i < rows.length; i++) {
+        const values = columns.map((column) => rows[i][column])
+        const offset = i * columns.length
+        valuePlaceholders.push(
+          `(${columns.map((_, j) => `$${offset + j + 1}`).join(",")})`,
         )
+        allValues.push(...values)
       }
+
+      await client.query(
+        `INSERT INTO ${this.partitionOf(tableName)} (${columns.join(",")}) VALUES ${valuePlaceholders.join(",")}`,
+        allValues,
+      )
 
       completedRows += rows.length
     }
 
     const batch: any[] = []
     await pipeline(
-      fs.createReadStream(filePath).pipe(
-        csv.parse({
-          headers: true,
-          ltrim: true,
-          ignoreEmpty: true,
-        }),
-      ),
+      fs.createReadStream(filePath),
+      csv.parse(CSV_PARSE_OPTIONS),
       async (rows: AsyncIterable<any>) => {
         for await (const item of rows) {
           batch.push(mapRow(item))
@@ -556,11 +574,7 @@ export class GtfsSyncService {
       agency_id: this.valueOrDefault(row.agency_id, defaultAgencyId),
       route_short_name: row.route_short_name,
       route_long_name: row.route_long_name,
-      route_desc: row.route_desc,
-      route_type: row.route_type,
-      route_url: row.route_url,
       route_color: row.route_color,
-      route_text_color: row.route_text_color,
     }))
   }
 
@@ -569,15 +583,8 @@ export class GtfsSyncService {
       stop_id: row.stop_id,
       stop_code: row.stop_code,
       stop_name: row.stop_name,
-      stop_desc: row.stop_desc,
       stop_lat: row.stop_lat,
       stop_lon: row.stop_lon,
-      zone_id: row.zone_id,
-      stop_url: row.stop_url,
-      location_type: row.location_type,
-      parent_station: row.parent_station,
-      stop_timezone: row.stop_timezone,
-      wheelchair_boarding: row.wheelchair_boarding,
     }))
   }
 
@@ -592,10 +599,7 @@ export class GtfsSyncService {
       stop_id: row.stop_id,
       stop_sequence: row.stop_sequence,
       stop_headsign: row.stop_headsign,
-      pickup_type: row.pickup_type,
-      drop_off_type: row.drop_off_type,
       shape_dist_traveled: row.shape_dist_traveled,
-      timepoint: row.timepoint,
     }))
   }
 
@@ -605,12 +609,7 @@ export class GtfsSyncService {
       service_id: row.service_id,
       trip_id: row.trip_id,
       trip_headsign: row.trip_headsign,
-      trip_short_name: row.trip_short_name,
       direction_id: row.direction_id,
-      block_id: row.block_id,
-      shape_id: row.shape_id,
-      wheelchair_accessible: row.wheelchair_accessible,
-      bikes_allowed: row.bikes_allowed,
     }))
   }
 

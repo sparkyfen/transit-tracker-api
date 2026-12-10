@@ -1,15 +1,19 @@
-import { NotFoundException } from "@nestjs/common"
+import { PinoLogger } from "nestjs-pino"
 import OnebusawaySDK, { APIError } from "onebusaway-sdk"
 import { AgenciesWithCoverageListResponse } from "onebusaway-sdk/resources/agencies-with-coverage.mjs"
 import { ArrivalAndDepartureListResponse } from "onebusaway-sdk/resources/arrival-and-departure.mjs"
+import { DateTimeService } from "src/modules/datetime/datetime.service"
+import { StopNotFoundError } from "src/modules/feed/feed.errors"
 import {
   FeedContext,
   RouteAtStop,
 } from "src/modules/feed/interfaces/feed-provider.interface"
 import { FeedCacheService } from "src/modules/feed/modules/feed-cache/feed-cache.service"
-import { OneBusAwayConfig } from "src/modules/feed/modules/one-bus-away/config"
+import {
+  OneBusAwayConfig,
+  OneBusAwayConfigSchema,
+} from "src/modules/feed/modules/one-bus-away/config"
 import { OneBusAwayService } from "src/modules/feed/modules/one-bus-away/one-bus-away.service"
-import { MockInstance } from "vitest"
 import { DeepMockProxy, mock, mockDeep, MockProxy } from "vitest-mock-extended"
 import fixture_arrivals_and_departures_1_71971 from "./__fixtures__/arrivals_and_departures_1_71971.json"
 import fixture_arrivals_and_departures_1_72476 from "./__fixtures__/arrivals_and_departures_1_72476.json"
@@ -20,20 +24,22 @@ import fixture_stops_for_route_1_102753 from "./__fixtures__/stops_for_route_1_1
 
 const feedContext: FeedContext<OneBusAwayConfig> = {
   feedCode: "test-feed",
-  config: {
+  config: OneBusAwayConfigSchema.parse({
     baseUrl: "https://api.example.com",
     apiKey: "testApiKey",
-  },
+  }),
 }
 
 describe("OneBusAwayService", () => {
   let oneBusAwayService: OneBusAwayService
   let mockCacheService: MockProxy<FeedCacheService>
   let mockObaSdk: DeepMockProxy<OnebusawaySDK>
+  let mockDateTimeService: MockProxy<DateTimeService>
 
   beforeEach(() => {
     mockCacheService = mock<FeedCacheService>()
     mockObaSdk = mockDeep<OnebusawaySDK>()
+    mockDateTimeService = mock<DateTimeService>()
 
     mockCacheService.cached.mockImplementation(async (_, fn) => {
       const result = await fn()
@@ -48,8 +54,26 @@ describe("OneBusAwayService", () => {
       feedContext,
       mockCacheService,
       mockObaSdk,
+      mockDateTimeService,
+      mock<PinoLogger>(),
     )
   })
+
+  function createServiceExcludingAgencies(excludeAgencyIds: string[]) {
+    return new OneBusAwayService(
+      {
+        ...feedContext,
+        config: OneBusAwayConfigSchema.parse({
+          ...feedContext.config,
+          excludeAgencyIds,
+        }),
+      },
+      mockCacheService,
+      mockObaSdk,
+      mockDateTimeService,
+      mock<PinoLogger>(),
+    )
+  }
 
   it("performs a health check successfully", async () => {
     await oneBusAwayService.healthCheck()
@@ -140,7 +164,7 @@ describe("OneBusAwayService", () => {
       ])
     })
 
-    it("handles 404 errors by throwing a NotFoundException", async () => {
+    it("handles 404 errors by throwing a StopNotFoundError", async () => {
       // Arrange
       const stopId = "1_99999"
       mockObaSdk.stop.retrieve.mockRejectedValueOnce(
@@ -151,12 +175,10 @@ describe("OneBusAwayService", () => {
       const act = () => oneBusAwayService.getRoutesForStop(stopId)
 
       // Assert
-      await expect(act).rejects.toThrowError(
-        new NotFoundException("Stop 1_99999 not found"),
-      )
+      await expect(act).rejects.toThrow(new StopNotFoundError("1_99999"))
     })
 
-    it("handles null responses by throwing a NotFoundException", async () => {
+    it("handles null responses by throwing a StopNotFoundError", async () => {
       // Arrange
       const stopId = "1_99999"
       mockObaSdk.stop.retrieve.mockResolvedValueOnce(null as any)
@@ -165,12 +187,10 @@ describe("OneBusAwayService", () => {
       const act = () => oneBusAwayService.getRoutesForStop(stopId)
 
       // Assert
-      await expect(act).rejects.toThrowError(
-        new NotFoundException("Stop 1_99999 not found"),
-      )
+      await expect(act).rejects.toThrow(new StopNotFoundError("1_99999"))
     })
 
-    it("handles other errors by throwing InternalServerErrorException", async () => {
+    it("rethrows unexpected SDK errors unchanged", async () => {
       // Arrange
       const stopId = "1_88888"
       mockObaSdk.stop.retrieve.mockRejectedValueOnce(
@@ -181,7 +201,53 @@ describe("OneBusAwayService", () => {
       const act = () => oneBusAwayService.getRoutesForStop(stopId)
 
       // Assert
-      await expect(act).rejects.toThrowError(/Internal Server Error/)
+      await expect(act).rejects.toBeInstanceOf(APIError)
+    })
+
+    it("throws StopNotFoundError when the stop's own agency is excluded", async () => {
+      // Arrange
+      const stopId = "1_71971"
+      const excludingService = createServiceExcludingAgencies(["1"])
+
+      mockObaSdk.stop.retrieve.mockResolvedValueOnce(
+        mockObaResponse(fixture_stop_1_71971),
+      )
+
+      // Act
+      const act = () => excludingService.getRoutesForStop(stopId)
+
+      // Assert
+      await expect(act).rejects.toThrow(new StopNotFoundError(stopId))
+    })
+
+    it("filters out routes belonging to excluded agencies", async () => {
+      // Arrange
+      const excludingService = createServiceExcludingAgencies(["1"])
+
+      const modifiedStop = structuredClone(fixture_stop_1_71971)
+      modifiedStop.entry.id = "40_71971"
+      modifiedStop.references.routes[0].agencyId = "40"
+      modifiedStop.references.routes[0].id = "40_102753"
+
+      mockObaSdk.stop.retrieve.mockResolvedValueOnce(
+        mockObaResponse(modifiedStop),
+      )
+
+      mockObaSdk.stopsForRoute.list.mockImplementation((routeId): any => {
+        if (routeId === "40_102753") {
+          return Promise.resolve(
+            mockObaResponse(fixture_stops_for_route_1_102753),
+          )
+        }
+
+        return Promise.reject(new Error("Route not found"))
+      })
+
+      // Act
+      const routes = await excludingService.getRoutesForStop("40_71971")
+
+      // Assert
+      expect(routes.map((r) => r.routeId)).toEqual(["40_102753"])
     })
   })
 
@@ -206,7 +272,7 @@ describe("OneBusAwayService", () => {
       })
     })
 
-    it("handles 404 errors by throwing a NotFoundException", async () => {
+    it("handles 404 errors by throwing a StopNotFoundError", async () => {
       // Arrange
       const stopId = "1_99999"
       mockObaSdk.stop.retrieve.mockRejectedValueOnce(
@@ -217,12 +283,10 @@ describe("OneBusAwayService", () => {
       const act = () => oneBusAwayService.getStop(stopId)
 
       // Assert
-      await expect(act).rejects.toThrowError(
-        new NotFoundException("Stop 1_99999 not found"),
-      )
+      await expect(act).rejects.toThrow(new StopNotFoundError("1_99999"))
     })
 
-    it("handles other errors by throwing InternalServerErrorException", async () => {
+    it("rethrows unexpected SDK errors unchanged", async () => {
       // Arrange
       const stopId = "1_88888"
       mockObaSdk.stop.retrieve.mockRejectedValueOnce(
@@ -233,22 +297,80 @@ describe("OneBusAwayService", () => {
       const act = () => oneBusAwayService.getStop(stopId)
 
       // Assert
-      await expect(act).rejects.toThrowError(/Internal Server Error/)
+      await expect(act).rejects.toBeInstanceOf(APIError)
+    })
+
+    it("throws StopNotFoundError when the stop's agency is excluded", async () => {
+      // Arrange
+      const stopId = "1_71971"
+      const excludingService = createServiceExcludingAgencies(["1"])
+
+      mockObaSdk.stop.retrieve.mockResolvedValueOnce(
+        mockObaResponse(fixture_stop_1_71971),
+      )
+
+      // Act
+      const act = () => excludingService.getStop(stopId)
+
+      // Assert
+      await expect(act).rejects.toThrow(new StopNotFoundError(stopId))
+    })
+  })
+
+  describe("getStopsInArea", () => {
+    it("excludes stops belonging to excluded agencies", async () => {
+      // Arrange
+      const excludingService = createServiceExcludingAgencies(["40"])
+
+      mockObaSdk.stopsForLocation.list.mockResolvedValueOnce(
+        mockObaResponse<any>({
+          limitExceeded: false,
+          outOfRange: false,
+          list: [
+            {
+              id: "1_71971",
+              lat: 47.674011,
+              lon: -122.13089,
+              locationType: 0,
+              name: "NE Redmond Way & Bear Creek Pkwy",
+              parent: "",
+              routeIds: [],
+              staticRouteIds: [],
+              code: "71971",
+            },
+            {
+              id: "40_100236",
+              lat: 47.674011,
+              lon: -122.13089,
+              locationType: 0,
+              name: "Excluded Agency Stop",
+              parent: "",
+              routeIds: [],
+              staticRouteIds: [],
+              code: "100236",
+            },
+          ],
+          references: {
+            agencies: [],
+            routes: [],
+            situations: [],
+            stops: [],
+            trips: [],
+          },
+        }),
+      )
+
+      // Act
+      const stops = await excludingService.getStopsInArea([-123, 47, -122, 48])
+
+      // Assert
+      expect(stops.map((s) => s.stopId)).toEqual(["1_71971"])
     })
   })
 
   describe("getUpcomingTripsForRoutesAtStops", () => {
-    let dateSpy: MockInstance<() => any>
-
     beforeEach(() => {
-      dateSpy = vi.spyOn(Date, "now")
-      dateSpy.mockImplementation(() =>
-        new Date("2025-12-17T04:00:00Z").getTime(),
-      )
-    })
-
-    afterEach(() => {
-      dateSpy.mockRestore()
+      mockDateTimeService.now.mockReturnValue(new Date("2025-12-17T04:00:00Z"))
     })
 
     const testRoutesAtStops: RouteAtStop[] = [
@@ -271,6 +393,20 @@ describe("OneBusAwayService", () => {
 
         expect(matchingRouteAtStop).toBeDefined()
       }
+    })
+
+    it("keeps a known vehicle ID from an earlier update instead of a later placeholder", async () => {
+      // Arrange & Act
+
+      // Fixture data for stop 1_72476 contains two updates for trip
+      // 1_721019369: an earlier one with a real vehicle ID (1_6023), and a
+      // later one where OneBusAway fell back to reporting the trip's block
+      // ID (1_7896818) as a placeholder vehicle ID.
+      const upcomingTrips = await getUpcomingTripsForTestRoutes()
+
+      // Assert
+      const trip = upcomingTrips.find((t) => t.tripId === "1_721019369")
+      expect(trip?.vehicle).toBe("6023")
     })
 
     it.for([" ", " - ", ": "])(
@@ -341,6 +477,128 @@ describe("OneBusAwayService", () => {
       expect(scheduledTrip?.departureTime.getTime()).toBe(
         scheduledDepartureTime,
       )
+    })
+
+    it("ignores a schedule deviation from a different active trip", async () => {
+      // Arrange & Act
+      const tripId = "1_766488949"
+      const scheduledTime = new Date("2026-06-26T21:50:00-07:00").getTime()
+      const invalidPredictedTime = new Date(
+        "2026-06-26T00:09:59-07:00",
+      ).getTime()
+      const scheduleDeviation = -420
+
+      const upcomingTrips = await getUpcomingTripsForTestRoutes((resp) => {
+        const arrivalAndDeparture = resp.data.entry.arrivalsAndDepartures.find(
+          (ad) => ad.tripId === tripId,
+        )
+
+        if (!arrivalAndDeparture) {
+          return resp
+        }
+
+        arrivalAndDeparture.predicted = true
+        arrivalAndDeparture.scheduledArrivalTime = scheduledTime
+        arrivalAndDeparture.scheduledDepartureTime = scheduledTime
+        arrivalAndDeparture.predictedArrivalTime = invalidPredictedTime
+        arrivalAndDeparture.predictedDepartureTime = invalidPredictedTime
+        arrivalAndDeparture.tripStatus = {
+          ...arrivalAndDeparture.tripStatus!,
+          activeTripId: "95_128606262621",
+          predicted: true,
+          scheduleDeviation,
+        }
+
+        return resp
+      })
+
+      // Assert
+      const trip = upcomingTrips.find((trip) => trip.tripId === tripId)
+
+      expect(trip).toBeDefined()
+      expect(trip?.isRealtime).toBe(false)
+      expect(trip?.arrivalTime.getTime()).toBe(scheduledTime)
+      expect(trip?.departureTime.getTime()).toBe(scheduledTime)
+    })
+
+    it("uses a plausible schedule deviation from the target trip", async () => {
+      // Arrange & Act
+      const tripId = "1_766488949"
+      const invalidPredictedTime = new Date("2025-12-16T06:00:00Z").getTime()
+      const scheduleDeviation = -420
+      let scheduledArrivalTime = 0
+      let scheduledDepartureTime = 0
+
+      const upcomingTrips = await getUpcomingTripsForTestRoutes((resp) => {
+        const arrivalAndDeparture = resp.data.entry.arrivalsAndDepartures.find(
+          (ad) => ad.tripId === tripId,
+        )
+
+        if (!arrivalAndDeparture) {
+          return resp
+        }
+
+        scheduledArrivalTime = arrivalAndDeparture.scheduledArrivalTime
+        scheduledDepartureTime = arrivalAndDeparture.scheduledDepartureTime
+        arrivalAndDeparture.predicted = true
+        arrivalAndDeparture.predictedArrivalTime = invalidPredictedTime
+        arrivalAndDeparture.predictedDepartureTime = invalidPredictedTime
+        arrivalAndDeparture.tripStatus = {
+          ...arrivalAndDeparture.tripStatus!,
+          activeTripId: tripId,
+          predicted: true,
+          scheduleDeviation,
+        }
+
+        return resp
+      })
+
+      // Assert
+      const trip = upcomingTrips.find((trip) => trip.tripId === tripId)
+
+      expect(trip).toBeDefined()
+      expect(trip?.isRealtime).toBe(true)
+      expect(trip?.arrivalTime.getTime()).toBe(
+        scheduledArrivalTime + scheduleDeviation * 1000,
+      )
+      expect(trip?.departureTime.getTime()).toBe(
+        scheduledDepartureTime + scheduleDeviation * 1000,
+      )
+    })
+
+    it("falls back to scheduled times when all predictions are implausible", async () => {
+      // Arrange & Act
+      const tripId = "1_766488949"
+      const invalidPredictedTime = new Date("2025-12-16T06:00:00Z").getTime()
+      let scheduledArrivalTime = 0
+      let scheduledDepartureTime = 0
+
+      const upcomingTrips = await getUpcomingTripsForTestRoutes((resp) => {
+        const arrivalAndDeparture = resp.data.entry.arrivalsAndDepartures.find(
+          (ad) => ad.tripId === tripId,
+        )
+
+        if (!arrivalAndDeparture) {
+          return resp
+        }
+
+        scheduledArrivalTime = arrivalAndDeparture.scheduledArrivalTime
+        scheduledDepartureTime = arrivalAndDeparture.scheduledDepartureTime
+        arrivalAndDeparture.predicted = true
+        arrivalAndDeparture.predictedArrivalTime = invalidPredictedTime
+        arrivalAndDeparture.predictedDepartureTime = invalidPredictedTime
+        arrivalAndDeparture.tripStatus = undefined
+
+        return resp
+      })
+
+      // Assert
+      const trip = upcomingTrips.find((trip) => trip.tripId === tripId)
+
+      expect(trip).toBeDefined()
+      expect(trip?.isRealtime).toBe(false)
+      expect(trip?.arrivalTime.getTime()).toBe(scheduledArrivalTime)
+      expect(trip?.departureTime.getTime()).toBe(scheduledDepartureTime)
     })
 
     it("filters out trips which have already departed", async () => {
@@ -416,6 +674,35 @@ describe("OneBusAwayService", () => {
       expect(differentStopTrip).toBeUndefined()
     })
 
+    it("excludes routes and stops belonging to excluded agencies", async () => {
+      // Arrange
+      const excludingService = createServiceExcludingAgencies(["1"])
+
+      mockObaSdk.arrivalAndDeparture.list.mockImplementation((stopId): any => {
+        if (stopId === "1_71971") {
+          return Promise.resolve(
+            mockObaResponse(fixture_arrivals_and_departures_1_71971),
+          )
+        } else if (stopId === "1_72476") {
+          return Promise.resolve(
+            mockObaResponse(fixture_arrivals_and_departures_1_72476),
+          )
+        }
+
+        return Promise.reject(new Error("Stop not found"))
+      })
+
+      // Act
+      const upcomingTrips =
+        await excludingService.getUpcomingTripsForRoutesAtStops(
+          testRoutesAtStops,
+        )
+
+      // Assert
+      expect(upcomingTrips).toEqual([])
+      expect(mockObaSdk.arrivalAndDeparture.list).not.toHaveBeenCalled()
+    })
+
     it("requests data for each stop only once even if multiple routes are requested for the same stop", async () => {
       // Arrange & Act
       await getUpcomingTripsForTestRoutes()
@@ -457,6 +744,98 @@ describe("OneBusAwayService", () => {
         testRoutesAtStops,
       )
     }
+  })
+
+  describe("caller-provided IDs", () => {
+    const implausibleIds = [
+      ["has no agency separator", "71971"],
+      ["has an empty agency part", "_71971"],
+      ["has an empty entity part", "1_"],
+      ["contains a slash", "1_x/../../other-endpoint"],
+      ["contains a backslash", "1_x\\y"],
+      ["contains a control character", "1_x\u0000y"],
+    ]
+
+    it.each(implausibleIds)(
+      "getRoutesForStop treats an ID that %s as not found without calling the API",
+      async (_, stopId) => {
+        const act = () => oneBusAwayService.getRoutesForStop(stopId)
+
+        await expect(act).rejects.toThrow(new StopNotFoundError(stopId))
+        expect(mockObaSdk.stop.retrieve).not.toHaveBeenCalled()
+        expect(mockCacheService.cached).not.toHaveBeenCalled()
+      },
+    )
+
+    it.each(implausibleIds)(
+      "getStop treats an ID that %s as not found without calling the API",
+      async (_, stopId) => {
+        const act = () => oneBusAwayService.getStop(stopId)
+
+        await expect(act).rejects.toThrow(new StopNotFoundError(stopId))
+        expect(mockObaSdk.stop.retrieve).not.toHaveBeenCalled()
+        expect(mockCacheService.cached).not.toHaveBeenCalled()
+      },
+    )
+
+    it.each(implausibleIds)(
+      "getUpcomingTripsForRoutesAtStops returns no trips for a stop ID that %s without calling the API",
+      async (_, stopId) => {
+        mockDateTimeService.now.mockReturnValue(
+          new Date("2025-12-17T04:00:00Z"),
+        )
+
+        const upcomingTrips =
+          await oneBusAwayService.getUpcomingTripsForRoutesAtStops([
+            { stopId, routeId: "1_102704" },
+          ])
+
+        expect(upcomingTrips).toEqual([])
+        expect(mockObaSdk.arrivalAndDeparture.list).not.toHaveBeenCalled()
+        expect(mockCacheService.cached).not.toHaveBeenCalled()
+      },
+    )
+
+    it("keeps an ID with query and fragment characters inside its path segment", async () => {
+      // Arrange
+      const requestedUrls: URL[] = []
+      const recordRequestAndRespondNotFound = async (url: unknown) => {
+        requestedUrls.push(new URL(String(url)))
+        return new Response("null", {
+          headers: { "content-type": "application/json" },
+        })
+      }
+
+      const sdkWithRecordedRequests = new OnebusawaySDK({
+        apiKey: "testApiKey",
+        baseURL: "https://api.example.com",
+        maxRetries: 0,
+        fetch: recordRequestAndRespondNotFound as any,
+      })
+
+      const service = new OneBusAwayService(
+        feedContext,
+        mockCacheService,
+        sdkWithRecordedRequests,
+        mockDateTimeService,
+        mock<PinoLogger>(),
+      )
+
+      const stopId = "1_71971.json?minutesAfter=99999&x=#"
+
+      // Act
+      const act = () => service.getRoutesForStop(stopId)
+
+      // Assert
+      await expect(act).rejects.toThrow(new StopNotFoundError(stopId))
+
+      expect(requestedUrls).toHaveLength(1)
+      expect(requestedUrls[0].pathname).toBe(
+        `/api/where/stop/${encodeURIComponent(stopId)}.json`,
+      )
+      expect(requestedUrls[0].searchParams.has("minutesAfter")).toBe(false)
+      expect(requestedUrls[0].hash).toBe("")
+    })
   })
 
   function mockObaResponse<T>(data: Partial<T>) {

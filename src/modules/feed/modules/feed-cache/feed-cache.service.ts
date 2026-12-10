@@ -1,14 +1,35 @@
-import { Inject, Injectable, Optional } from "@nestjs/common"
-import { REQUEST } from "@nestjs/core"
+import { Inject, Injectable, Optional, Scope } from "@nestjs/common"
 import { Counter, Histogram, ValueType } from "@opentelemetry/api"
 import { SentryTraced } from "@sentry/nestjs"
 import * as Sentry from "@sentry/node"
 import { Cacheable } from "cacheable"
+import ms from "ms"
 import { MetricService } from "nestjs-otel"
+import { DeepReadonly } from "ts-essentials"
 import { FeedCacheGeneration } from "../../../cache/feed-cache-generation.service"
+import { FEED_CONTEXT } from "../../feed-context"
 import type { FeedContext } from "../../interfaces/feed-provider.interface"
 
-@Injectable()
+const MIN_TTL_FOR_JITTER_MS = ms("1h")
+const TTL_JITTER_RATIO = 0.1
+
+/** Spreads out long TTLs so entries filled together don't all expire together (prevents query storms) */
+function withExpiryJitter(ttl: number | undefined): number | undefined {
+  if (ttl === undefined || ttl < MIN_TTL_FOR_JITTER_MS) {
+    return ttl
+  }
+
+  const jitterFactor = 1 + (Math.random() * 2 - 1) * TTL_JITTER_RATIO
+  return Math.round(ttl * jitterFactor)
+}
+
+export function cacheKeyFromParts(
+  ...parts: ReadonlyArray<string | number>
+): string {
+  return JSON.stringify(parts)
+}
+
+@Injectable({ scope: Scope.REQUEST })
 export class FeedCacheService {
   private readonly feedCode: string
   private readonly cacheHitsMetric?: Counter
@@ -19,7 +40,7 @@ export class FeedCacheService {
 
   constructor(
     private readonly cacheManager: Cacheable,
-    @Inject(REQUEST) { feedCode }: FeedContext,
+    @Inject(FEED_CONTEXT) { feedCode }: FeedContext,
     private readonly generation: FeedCacheGeneration,
     @Optional() metricService?: MetricService,
   ) {
@@ -53,7 +74,7 @@ export class FeedCacheService {
     key: string,
     fn: () => Promise<T | { value: T; ttl: number }>,
     ttl?: number,
-  ): Promise<T> {
+  ): Promise<DeepReadonly<T>> {
     const span = Sentry.getActiveSpan()
     if (span) {
       Sentry.updateSpanName(span, `cached ${key}`)
@@ -84,7 +105,11 @@ export class FeedCacheService {
       const result = await fn()
       if (result instanceof Object && "value" in result && "ttl" in result) {
         if (result.ttl > 0) {
-          this.cacheManager.set(cacheKey, result.value, result.ttl)
+          this.cacheManager.set(
+            cacheKey,
+            result.value,
+            withExpiryJitter(result.ttl),
+          )
         }
 
         this.cacheTtlMetric?.record(result.ttl, {
@@ -94,7 +119,7 @@ export class FeedCacheService {
         return result.value
       }
 
-      this.cacheManager.set(cacheKey, result, ttl)
+      this.cacheManager.set(cacheKey, result, withExpiryJitter(ttl))
 
       this.cacheTtlMetric?.record(ttl ?? 0, {
         feed_code: this.feedCode,
@@ -103,13 +128,9 @@ export class FeedCacheService {
       return result
     }
 
-    const promise = getValue()
+    const promise = getValue().finally(() => this.pendingCache.delete(key))
     this.pendingCache.set(key, promise)
 
-    try {
-      return await promise
-    } finally {
-      this.pendingCache.delete(key)
-    }
+    return promise as Promise<DeepReadonly<T>>
   }
 }

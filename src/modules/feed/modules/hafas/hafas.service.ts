@@ -1,14 +1,13 @@
-import { Inject, Logger } from "@nestjs/common"
-import { REQUEST } from "@nestjs/core"
+import { Inject } from "@nestjs/common"
 import * as turf from "@turf/turf"
 import { BBox } from "geojson"
-import {
-  createClient,
-  DeparturesArrivalsOptions,
-  HafasClient,
-} from "hafas-client"
+import type { DeparturesArrivalsOptions, HafasClient } from "hafas-client"
 import ms from "ms"
+import { PinoLogger } from "nestjs-pino"
+import { DateTimeService } from "src/modules/datetime/datetime.service"
+import { DeepReadonly } from "ts-essentials"
 import { RegisterFeedProvider } from "../../decorators/feed-provider.decorator"
+import { FEED_CONTEXT } from "../../feed-context"
 import type {
   FeedContext,
   FeedProvider,
@@ -18,22 +17,24 @@ import type {
   TripStop,
 } from "../../interfaces/feed-provider.interface"
 import { FeedCacheService } from "../feed-cache/feed-cache.service"
-import { HafasConfig } from "./config"
+import { HAFAS_CLIENT } from "./client.provider"
+import { HafasConfig, HafasConfigSchema } from "./config"
+import { toStopDomainError } from "./hafas.errors"
 
 @RegisterFeedProvider("hafas")
 export class HafasService implements FeedProvider {
-  private readonly logger: Logger
-  private readonly hafasClient: HafasClient
-
   constructor(
-    @Inject(REQUEST) { feedCode, config }: FeedContext<HafasConfig>,
+    @Inject(FEED_CONTEXT) { feedCode }: FeedContext<HafasConfig>,
     private readonly cache: FeedCacheService,
+    @Inject(HAFAS_CLIENT) private readonly hafasClient: HafasClient,
+    private readonly dateTime: DateTimeService,
+    private readonly logger: PinoLogger,
   ) {
-    this.logger = new Logger(`${HafasService.name}[${feedCode}]`)
+    this.logger.setContext(`${HafasService.name}[${feedCode}]`)
+  }
 
-    this.logger.log(`Initializing with HAFAS profile: ${config.profile}`)
-    const { profile } = require(`hafas-client/p/${config.profile}`)
-    this.hafasClient = createClient(profile, config.userAgent)
+  static validateConfig(config: any): HafasConfig {
+    return HafasConfigSchema.parse(config)
   }
 
   getMetadata(): Promise<Record<string, any>> {
@@ -68,7 +69,7 @@ export class HafasService implements FeedProvider {
       const trips = await this.getUpcomingTripsForStop(stopId)
 
       for (const trip of trips) {
-        if (trip.departureTime < new Date()) {
+        if (trip.departureTime < this.dateTime.now()) {
           continue
         }
 
@@ -81,7 +82,18 @@ export class HafasService implements FeedProvider {
     return tripStops
   }
 
-  private async getUpcomingTripsForStop(stopId: string): Promise<TripStop[]> {
+  // Call `fn` and translate into domain errors if necessary
+  private async forStop<T>(stopId: string, fn: () => Promise<T>): Promise<T> {
+    try {
+      return await fn()
+    } catch (error) {
+      throw toStopDomainError(error, stopId) ?? error
+    }
+  }
+
+  private async getUpcomingTripsForStop(
+    stopId: string,
+  ): Promise<ReadonlyArray<DeepReadonly<TripStop>>> {
     return this.cache.cached(`upcomingTripsForStop-${stopId}`, async () => {
       const opts: DeparturesArrivalsOptions = {
         duration: 60,
@@ -92,10 +104,12 @@ export class HafasService implements FeedProvider {
         remarks: false,
       }
 
-      const [{ arrivals }, { departures }] = await Promise.all([
-        this.hafasClient.arrivals(stopId, opts),
-        this.hafasClient.departures(stopId, opts),
-      ])
+      const [{ arrivals }, { departures }] = await this.forStop(stopId, () =>
+        Promise.all([
+          this.hafasClient.arrivals(stopId, opts),
+          this.hafasClient.departures(stopId, opts),
+        ]),
+      )
 
       const tripStops: TripStop[] = []
 
@@ -137,6 +151,7 @@ export class HafasService implements FeedProvider {
             routeName: trip.line?.name ?? "Unnamed Route",
             routeColor: null,
             stopName: trip.stop?.name ?? "Unnamed Stop",
+            directionId: trip.direction ?? null,
             headsign:
               trip.direction ??
               trip.destination?.name ??
@@ -144,6 +159,7 @@ export class HafasService implements FeedProvider {
               "Unknown",
             arrivalTime: new Date(when),
             departureTime: new Date(when),
+            vehicle: null, // Hafas does not appear to provide vehicle IDs
             isRealtime,
           })
         }
@@ -153,17 +169,21 @@ export class HafasService implements FeedProvider {
     })
   }
 
-  getStop(stopId: string): Promise<Stop> {
+  getStop(): Promise<Stop> {
     throw new Error("Method not implemented.")
   }
 
-  getRoutesForStop(stopId: string): Promise<StopRoute[]> {
+  getRoutesForStop(
+    stopId: string,
+  ): Promise<ReadonlyArray<DeepReadonly<StopRoute>>> {
     return this.cache.cached(`routesForStop-${stopId}`, async () => {
-      const stop = await this.hafasClient.stop(stopId, {
-        subStops: false,
-        entrances: false,
-        linesOfStops: true,
-      })
+      const stop = await this.forStop(stopId, () =>
+        this.hafasClient.stop(stopId, {
+          subStops: false,
+          entrances: false,
+          linesOfStops: true,
+        }),
+      )
 
       if (stop.type === "location") {
         return []
