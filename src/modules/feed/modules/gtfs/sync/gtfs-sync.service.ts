@@ -41,12 +41,21 @@ export const STALE_SYNC_LOCK_SECONDS = 6 * 60 * 60
  * Returns no rows when a live sync still holds the lock. `xmax <> 0` is true
  * when the row was updated rather than inserted, i.e. a lock was reclaimed.
  * The returned `locked_at` identifies this holder, so the release can tell
- * its own lock from one a later sync has since reclaimed.
+ * its own lock from one a later sync has since reclaimed. It comes back as
+ * text: the column has microsecond precision, and the driver would otherwise
+ * turn it into a JS Date, which keeps only milliseconds and never matches.
  */
 export const OBTAIN_SYNC_LOCK_SQL = `INSERT INTO sync_lock (feed_code) VALUES ($1)
    ON CONFLICT (feed_code) DO UPDATE SET locked_at = now()
      WHERE sync_lock.locked_at < now() - ($2 * interval '1 second')
-   RETURNING xmax <> 0 AS reclaimed, locked_at`
+   RETURNING xmax <> 0 AS reclaimed, locked_at::text AS locked_at`
+
+/**
+ * Releases the sync lock only if it is still the one this holder took.
+ * $1 = feed code, $2 = the `locked_at` text that OBTAIN_SYNC_LOCK_SQL returned.
+ */
+export const RELEASE_SYNC_LOCK_SQL =
+  "DELETE FROM sync_lock WHERE feed_code = $1 AND locked_at = $2::timestamptz"
 
 @Injectable()
 export class GtfsSyncService {
@@ -260,10 +269,10 @@ export class GtfsSyncService {
     const lockedAt = this.heldLockAt
     this.heldLockAt = null
 
-    const result = await this.db.query(
-      "DELETE FROM sync_lock WHERE feed_code = $1 AND locked_at = $2",
-      [this.feedCode, lockedAt],
-    )
+    const result = await this.db.query(RELEASE_SYNC_LOCK_SQL, [
+      this.feedCode,
+      lockedAt,
+    ])
 
     if (result.rowCount === 0) {
       this.logger.warn(

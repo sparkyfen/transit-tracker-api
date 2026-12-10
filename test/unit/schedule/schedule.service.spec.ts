@@ -497,6 +497,81 @@ describe("ScheduleService", () => {
       expect(scheduleUpdates.length).toBe(1)
     })
 
+    // The shown trip stays the same, so only the per-trip counts and the
+    // realtime delay tell the client anything changed. A sign showing "1 more
+    // today" has to hear when that drops to 0.
+    it("publishes an update when only the trips after the shown one change", async () => {
+      const scheduleOptions: ScheduleOptions = {
+        feedCode: "testFeed",
+        routes: [{ routeId: "route1", stopId: "stop1", offset: 0 }],
+        limit: 1,
+      }
+
+      const trips = makeMockTripStops("route1", "stop1", 3)
+
+      mockFeedProvider.getUpcomingTripsForRoutesAtStops.mockResolvedValue(trips)
+
+      const finish = collectValues(
+        scheduleService.subscribeToSchedule(scheduleOptions),
+      )
+
+      // The last trip of the day is cancelled; the shown trip is unchanged.
+      mockFeedProvider.getUpcomingTripsForRoutesAtStops.mockResolvedValue(
+        trips.slice(0, 2),
+      )
+
+      await vi.advanceTimersByTimeAsync(45000)
+
+      const scheduleUpdates = finish()
+
+      expect(scheduleUpdates.map((u) => u.trips[0]!.tripId)).toEqual([
+        trips[0]!.tripId,
+        trips[0]!.tripId,
+      ])
+      expect(scheduleUpdates.map((u) => u.trips[0]!.remainingTrips)).toEqual([
+        2, 1,
+      ])
+    })
+
+    it.each([
+      [
+        "tripsRemainingToday",
+        { tripsRemainingToday: 1 },
+        { tripsRemainingToday: 0 },
+      ],
+      ["delaySeconds", { delaySeconds: 0 }, { delaySeconds: 120 }],
+    ] as const)(
+      "publishes an update when only %s changes",
+      async (_field, before, after) => {
+        const scheduleOptions: ScheduleOptions = {
+          feedCode: "testFeed",
+          routes: [{ routeId: "route1", stopId: "stop1", offset: 0 }],
+          limit: 5,
+        }
+
+        const [trip] = makeMockTripStops("route1", "stop1", 1)
+
+        mockFeedProvider.getUpcomingTripsForRoutesAtStops.mockResolvedValue([
+          { ...trip!, ...before },
+        ])
+
+        const finish = collectValues(
+          scheduleService.subscribeToSchedule(scheduleOptions),
+        )
+
+        mockFeedProvider.getUpcomingTripsForRoutesAtStops.mockResolvedValue([
+          { ...trip!, ...after },
+        ])
+
+        await vi.advanceTimersByTimeAsync(45000)
+
+        const scheduleUpdates = finish()
+
+        expect(scheduleUpdates).toHaveLength(2)
+        expect(scheduleUpdates[1]!.trips[0]).toMatchObject(after)
+      },
+    )
+
     function collectValues<T>(observable: Observable<T>): () => T[] {
       const values: T[] = []
       const sub = observable.subscribe((value) => {

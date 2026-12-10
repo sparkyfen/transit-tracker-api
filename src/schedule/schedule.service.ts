@@ -333,7 +333,10 @@ export class ScheduleService {
         pt[i].tripId !== ct[i].tripId ||
         pt[i].arrivalTime !== ct[i].arrivalTime ||
         pt[i].departureTime !== ct[i].departureTime ||
-        pt[i].isRealtime !== ct[i].isRealtime
+        pt[i].isRealtime !== ct[i].isRealtime ||
+        pt[i].remainingTrips !== ct[i].remainingTrips ||
+        pt[i].tripsRemainingToday !== ct[i].tripsRemainingToday ||
+        pt[i].delaySeconds !== ct[i].delaySeconds
       )
         return false
     }

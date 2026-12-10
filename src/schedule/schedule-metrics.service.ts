@@ -207,7 +207,10 @@ export class ScheduleMetricsService
     const pipeline = this.redis.pipeline()
 
     if (action === "add") {
-      pipeline.hset(this.instanceKey, handle, JSON.stringify(subscription))
+      // walkingFrom is the subscriber's own position; the shared counts
+      // don't need it, so it stays out of Redis.
+      const shared = { ...subscription, walkingFrom: undefined }
+      pipeline.hset(this.instanceKey, handle, JSON.stringify(shared))
     } else {
       pipeline.hdel(this.instanceKey, handle)
     }
