@@ -1,4 +1,6 @@
 import { StartedPostgreSqlContainer } from "@testcontainers/postgresql"
+import { readdirSync } from "fs"
+import { join } from "path"
 import { Client, Pool } from "pg"
 import { setupTestDatabase } from "./helpers/postgres"
 
@@ -43,13 +45,12 @@ describe("init migration with pre-existing roles", () => {
     const { rows } = await pool.query<{ version: string }>(
       "SELECT version FROM schema_migrations ORDER BY version",
     )
-    expect(rows.map((r) => r.version)).toEqual([
-      "20251016032731",
-      "20251017224354",
-      "20251027221833",
-      "20251118045713",
-      "20251120062000",
-    ])
+    const expected = readdirSync(join(__dirname, "../../db/migrations"))
+      .filter((file) => file.endsWith(".sql"))
+      .map((file) => file.split("_")[0])
+      .sort()
+    expect(expected.length).toBeGreaterThan(0)
+    expect(rows.map((r) => r.version)).toEqual(expected)
   })
 
   it("gives both roles their intended attributes", async () => {
