@@ -40,11 +40,12 @@ describe("sync lock", () => {
   })
 
   /** Mirrors GtfsDbService.tx() so the role's grants are exercised too. */
-  async function obtain(feedCode = FEED) {
+  async function obtain(feedCode = FEED, settings: string[] = []) {
     const client = await pool.connect()
     try {
       await client.query("BEGIN")
       await client.query("SET LOCAL ROLE gtfs")
+      for (const setting of settings) await client.query(setting)
       const result = await client.query(OBTAIN_SYNC_LOCK_SQL, [
         feedCode,
         STALE_SYNC_LOCK_SECONDS,
@@ -60,11 +61,16 @@ describe("sync lock", () => {
   }
 
   /** Releases with the locked_at the obtain handed back, as the service does. */
-  async function release(lockedAt: unknown, feedCode = FEED) {
+  async function release(
+    lockedAt: unknown,
+    feedCode = FEED,
+    settings: string[] = [],
+  ) {
     const client = await pool.connect()
     try {
       await client.query("BEGIN")
       await client.query("SET LOCAL ROLE gtfs")
+      for (const setting of settings) await client.query(setting)
       const result = await client.query(RELEASE_SYNC_LOCK_SQL, [
         feedCode,
         lockedAt,
@@ -190,5 +196,24 @@ describe("sync lock", () => {
 
     expect(result.rowCount).toBe(0)
     expect(await lockRows()).toEqual([{ feed_code: FEED }])
+  })
+
+  // The value handed back must not depend on how the session formats dates.
+  // Under SQL DateStyle a zone comes out as an abbreviation ("IST") that
+  // another session can read as a different zone, or with day and month
+  // swapped, and then the release would match nothing.
+  it("releases its own lock whatever the sessions' date settings", async () => {
+    const held = await obtain(FEED, [
+      "SET LOCAL datestyle = 'SQL, DMY'",
+      "SET LOCAL timezone = 'Asia/Kolkata'",
+    ])
+
+    const result = await release(held.rows[0].locked_at, FEED, [
+      "SET LOCAL datestyle = 'SQL, MDY'",
+      "SET LOCAL timezone = 'America/Los_Angeles'",
+    ])
+
+    expect(result.rowCount).toBe(1)
+    expect(await lockRows()).toEqual([])
   })
 })

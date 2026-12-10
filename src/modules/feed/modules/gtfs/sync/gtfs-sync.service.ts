@@ -44,11 +44,14 @@ export const STALE_SYNC_LOCK_SECONDS = 6 * 60 * 60
  * its own lock from one a later sync has since reclaimed. It comes back as
  * text: the column has microsecond precision, and the driver would otherwise
  * turn it into a JS Date, which keeps only milliseconds and never matches.
+ * The text is fixed-format UTC so it reads back the same whatever the
+ * session's DateStyle and TimeZone are.
  */
 export const OBTAIN_SYNC_LOCK_SQL = `INSERT INTO sync_lock (feed_code) VALUES ($1)
    ON CONFLICT (feed_code) DO UPDATE SET locked_at = now()
      WHERE sync_lock.locked_at < now() - ($2 * interval '1 second')
-   RETURNING xmax <> 0 AS reclaimed, locked_at::text AS locked_at`
+   RETURNING xmax <> 0 AS reclaimed,
+     to_char(locked_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS locked_at`
 
 /**
  * Releases the sync lock only if it is still the one this holder took.
