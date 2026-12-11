@@ -159,6 +159,11 @@ export class GtfsSyncService {
     const directory = path.join(tmpdir(), "gtfs-import")
 
     try {
+      // Before anything that can fail: a feed whose download fails still
+      // gets its (empty) tables, so queries that ask every feed, like
+      // GET /feeds, don't throw on it.
+      await this.createPartitions()
+
       const resourceMetadata =
         await this.webResourceService.getResourceMetadata(
           url,
@@ -196,8 +201,6 @@ export class GtfsSyncService {
         this.config.static,
         zipDirectory,
       )
-
-      await this.createPartitions()
 
       const validationResult =
         await this.gtfsValidatorService.validateFeed(zipDirectory)
