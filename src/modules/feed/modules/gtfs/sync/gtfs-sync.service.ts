@@ -101,13 +101,15 @@ export class GtfsSyncService {
   private async createPartitions() {
     const conn = await this.db.obtainConnection()
 
-    for (const table of GTFS_TABLES) {
-      await conn.query(
-        `CREATE TABLE IF NOT EXISTS ${this.partitionOf(table)} PARTITION OF ${table} FOR VALUES IN ('${this.feedCode}')`,
-      )
+    try {
+      for (const table of GTFS_TABLES) {
+        await conn.query(
+          `CREATE TABLE IF NOT EXISTS ${this.partitionOf(table)} PARTITION OF ${table} FOR VALUES IN ('${this.feedCode}')`,
+        )
+      }
+    } finally {
+      conn.release()
     }
-
-    conn.release()
   }
 
   private async isResourceNewer({
@@ -159,6 +161,11 @@ export class GtfsSyncService {
     const directory = path.join(tmpdir(), "gtfs-import")
 
     try {
+      // Before anything that can fail: a feed whose download fails still
+      // gets its (empty) tables, so queries that ask every feed, like
+      // GET /feeds, don't throw on it.
+      await this.createPartitions()
+
       const resourceMetadata =
         await this.webResourceService.getResourceMetadata(
           url,
@@ -196,8 +203,6 @@ export class GtfsSyncService {
         this.config.static,
         zipDirectory,
       )
-
-      await this.createPartitions()
 
       const validationResult =
         await this.gtfsValidatorService.validateFeed(zipDirectory)
