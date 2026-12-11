@@ -1,10 +1,13 @@
 import { BadRequestException } from "@nestjs/common"
 import { Test, TestingModule } from "@nestjs/testing"
+import { Scope } from "@sentry/node"
 import { randomUUID } from "crypto"
 import { IncomingMessage } from "http"
 import ms from "ms"
+import { getLoggerToken, PinoLogger } from "nestjs-pino"
 import { Socket } from "net"
-import { firstValueFrom, Observable, of } from "rxjs"
+import { Observable, of } from "rxjs"
+import { ScheduleMetricsService } from "src/schedule/schedule-metrics.service"
 import {
   ScheduleGateway,
   ScheduleSubscriptionDto,
@@ -15,13 +18,14 @@ import {
   ScheduleUpdate,
 } from "src/schedule/schedule.service"
 import { vi } from "vitest"
-import { mock, MockProxy } from "vitest-mock-extended"
+import { mock, mockDeep, MockProxy } from "vitest-mock-extended"
 import { WebSocket } from "ws"
 
 // Mock the WebSocket exception filters
 vi.mock("src/filters/ws-exception.filter", () => ({
   WebSocketExceptionFilter: vi.fn(),
   WebSocketHttpExceptionFilter: vi.fn(),
+  WebSocketDomainExceptionFilter: vi.fn(),
 }))
 
 describe("ScheduleGateway", () => {
@@ -39,6 +43,14 @@ describe("ScheduleGateway", () => {
           provide: ScheduleService,
           useValue: mockScheduleService,
         },
+        {
+          provide: ScheduleMetricsService,
+          useValue: mock<ScheduleMetricsService>(),
+        },
+        {
+          provide: getLoggerToken(ScheduleGateway.name),
+          useValue: mockDeep<PinoLogger>(),
+        },
       ],
     }).compile()
 
@@ -53,9 +65,13 @@ describe("ScheduleGateway", () => {
   })
 
   function makeMockClient() {
-    const clientId = randomUUID()
-    const mockClient = { id: clientId } as any
-    return { mockClient, clientId }
+    const sessionId = randomUUID()
+    const mockClient = { sessionId, sentryScope: {} } as any
+    return { mockClient, sessionId }
+  }
+
+  function waitForGracePeriod() {
+    return vi.advanceTimersByTimeAsync(1000)
   }
 
   describe("handleConnection", () => {
@@ -67,8 +83,19 @@ describe("ScheduleGateway", () => {
       gateway.handleConnection(mockClient, mock<IncomingMessage>())
 
       // Assert
-      expect(mockClient.id).toBeDefined()
-      expect(typeof mockClient.id).toBe("string")
+      expect(mockClient.sessionId).toBeDefined()
+      expect(typeof mockClient.sessionId).toBe("string")
+    })
+
+    it("should assign a Sentry isolation scope to the client", () => {
+      // Arrange
+      const mockClient = mock<WebSocket>() as any
+
+      // Act
+      gateway.handleConnection(mockClient, mock<IncomingMessage>())
+
+      // Assert
+      expect(mockClient.sentryScope).toBeInstanceOf(Scope)
     })
 
     it("should add the ipAddress based on socket IP if not proxied", () => {
@@ -77,7 +104,7 @@ describe("ScheduleGateway", () => {
       const mockRequest = mock<IncomingMessage>()
       const mockSocket = mock<Socket>()
 
-      // @ts-ignore
+      // @ts-expect-error - assigning read-only property for testing
       mockSocket.remoteAddress = "1.1.1.1"
       mockRequest.socket = mockSocket
 
@@ -103,6 +130,87 @@ describe("ScheduleGateway", () => {
     })
   })
 
+  describe("connectionCount / shedConnections", () => {
+    const openClient = () => ({ readyState: WebSocket.OPEN, close: vi.fn() })
+    const closingClient = () => ({
+      readyState: WebSocket.CLOSING,
+      close: vi.fn(),
+    })
+    const closedClient = () => ({
+      readyState: WebSocket.CLOSED,
+      close: vi.fn(),
+    })
+
+    function setClients(clients: unknown[]) {
+      Object.defineProperty(gateway, "server", {
+        value: { clients: new Set(clients) },
+        writable: true,
+        configurable: true,
+      })
+    }
+
+    it("counts only open clients", () => {
+      // Arrange
+      setClients([openClient(), openClient(), closingClient()])
+
+      // Act
+      const count = gateway.connectionCount
+
+      // Assert
+      expect(count).toBe(2)
+    })
+
+    it("returns 0 when no server is attached", () => {
+      // Arrange (no server set)
+
+      // Act & Assert
+      expect(gateway.connectionCount).toBe(0)
+    })
+
+    it("closes up to the target number of open clients and returns the count", () => {
+      // Arrange
+      const clients = [openClient(), openClient(), openClient()]
+      setClients(clients)
+
+      // Act
+      const closed = gateway.shedConnections(2, 1001)
+
+      // Assert
+      expect(closed).toBe(2)
+      expect(clients[0].close).toHaveBeenCalledWith(1001)
+      expect(clients[1].close).toHaveBeenCalledWith(1001)
+      expect(clients[2].close).not.toHaveBeenCalled()
+    })
+
+    it("skips clients that are not open", () => {
+      // Arrange
+      const closed = closedClient()
+      const open = openClient()
+      setClients([closed, open])
+
+      // Act
+      const count = gateway.shedConnections(5, 1001)
+
+      // Assert
+      expect(count).toBe(1)
+      expect(closed.close).not.toHaveBeenCalled()
+      expect(open.close).toHaveBeenCalledWith(1001)
+    })
+
+    it("closes nothing when the target is not positive", () => {
+      // Arrange
+      const client = openClient()
+      setClients([client])
+
+      // Act
+      const count = gateway.shedConnections(0, 1001)
+
+      // Assert
+      expect(count).toBe(0)
+      expect(client.close).not.toHaveBeenCalled()
+    })
+  })
+
   describe("subscribeToSchedule", () => {
     beforeEach(() => {
       vi.useFakeTimers()
@@ -114,11 +222,11 @@ describe("ScheduleGateway", () => {
 
     it("should throw if client already has a subscription", () => {
       // Arrange
-      const { mockClient, clientId } = makeMockClient()
+      const { mockClient, sessionId } = makeMockClient()
       const dto = new ScheduleSubscriptionDto()
 
       // Set up subscriber list to already contain the client ID
-      const subscribersSet = new Set<string>([clientId])
+      const subscribersSet = new Set<string>([sessionId])
       // Use private property access to set the subscribers
       Object.defineProperty(gateway, "subscribers", {
         value: subscribersSet,
@@ -140,7 +248,7 @@ describe("ScheduleGateway", () => {
       const dto = new ScheduleSubscriptionDto()
       dto.routeStopPairs = ""
 
-      let pairs: RouteAtStopWithOffset[] = []
+      const pairs: RouteAtStopWithOffset[] = []
       for (let i = 1; i <= 26; i++) {
         dto.routeStopPairs += `route${i},stop${i}`
         if (i < 26) {
@@ -187,12 +295,13 @@ describe("ScheduleGateway", () => {
         expect.objectContaining({
           feedCode: undefined,
         }),
+        mockClient.sentryScope,
       )
     })
 
     it("should add client to subscribers and create schedule subscription", () => {
       // Arrange
-      const { mockClient, clientId } = makeMockClient()
+      const { mockClient, sessionId } = makeMockClient()
       const dto = new ScheduleSubscriptionDto()
       dto.routeStopPairs = "route1,stop1;route2,stop2"
       dto.limit = 5
@@ -217,25 +326,28 @@ describe("ScheduleGateway", () => {
         "route1,stop1;route2,stop2",
       )
 
-      expect(mockScheduleService.subscribeToSchedule).toHaveBeenCalledWith({
-        feedCode: undefined,
-        routes: [
-          { routeId: "route1", stopId: "stop1", offset: 0 },
-          { routeId: "route2", stopId: "stop2", offset: 0 },
-        ],
-        limit: 5,
-        sortByDeparture: true,
-        listMode: "sequential",
-      })
+      expect(mockScheduleService.subscribeToSchedule).toHaveBeenCalledWith(
+        {
+          feedCode: undefined,
+          routes: [
+            { routeId: "route1", stopId: "stop1", offset: 0 },
+            { routeId: "route2", stopId: "stop2", offset: 0 },
+          ],
+          limit: 5,
+          sortByDeparture: true,
+          listMode: "sequential",
+        },
+        mockClient.sentryScope,
+      )
 
       // Check that client is added to subscribers
       const subscribers = gateway["subscribers"] as Set<string>
-      expect(subscribers.has(clientId)).toBe(true)
+      expect(subscribers.has(sessionId)).toBe(true)
     })
 
     it("should remove client from subscribers when subscription finalizes", async () => {
       // Arrange
-      const { mockClient, clientId } = makeMockClient()
+      const { mockClient, sessionId } = makeMockClient()
       const dto = new ScheduleSubscriptionDto()
       dto.routeStopPairs = "route1,stop1"
       dto.limit = 5
@@ -250,17 +362,20 @@ describe("ScheduleGateway", () => {
 
       // Act
       const result$ = gateway.subscribeToSchedule(dto, mockClient)
+      const subscription = result$.subscribe()
 
-      // Trigger subscription and wait for it to complete
-      await firstValueFrom(result$)
+      // The schedule observable completes once the grace period passes, which
+      // finalizes the schedule branch and removes the client.
+      await waitForGracePeriod()
 
       // Assert
-      // Check that client was removed from subscribers after observable completes
       const subscribers = gateway["subscribers"] as Set<string>
-      expect(subscribers.has(clientId)).toBe(false)
+      expect(subscribers.has(sessionId)).toBe(false)
+
+      subscription.unsubscribe()
     })
 
-    it("should emit schedule updates and then heartbeat signals at 30 second intervals", async () => {
+    it("should emit an immediate heartbeat, then the schedule update, then heartbeats every 30 seconds", async () => {
       // Arrange
       const { mockClient } = makeMockClient()
       const dto = new ScheduleSubscriptionDto()
@@ -285,9 +400,18 @@ describe("ScheduleGateway", () => {
         emittedEvents.push(event)
       })
 
-      // Initial schedule event
+      // Immediate heartbeat on connect
       expect(emittedEvents.length).toBe(1)
       expect(emittedEvents[0]).toEqual({
+        event: "heartbeat",
+        data: null,
+      })
+
+      // Schedule event after the grace period
+      await waitForGracePeriod()
+
+      expect(emittedEvents.length).toBe(2)
+      expect(emittedEvents[1]).toEqual({
         event: "schedule",
         data: mockScheduleUpdate,
       })
@@ -296,8 +420,8 @@ describe("ScheduleGateway", () => {
       await vi.advanceTimersByTimeAsync(30000)
 
       // Should have heartbeat event
-      expect(emittedEvents.length).toBe(2)
-      expect(emittedEvents[1]).toEqual({
+      expect(emittedEvents.length).toBe(3)
+      expect(emittedEvents[2]).toEqual({
         event: "heartbeat",
         data: null,
       })
@@ -306,8 +430,8 @@ describe("ScheduleGateway", () => {
       await vi.advanceTimersByTimeAsync(30000)
 
       // Should have another heartbeat
-      expect(emittedEvents.length).toBe(3)
-      expect(emittedEvents[2]).toEqual({
+      expect(emittedEvents.length).toBe(4)
+      expect(emittedEvents[3]).toEqual({
         event: "heartbeat",
         data: null,
       })
@@ -339,7 +463,9 @@ describe("ScheduleGateway", () => {
             headsign: "Destination",
             arrivalTime: Date.now() / 1000 + 300,
             departureTime: Date.now() / 1000 + 330,
+            vehicle: null,
             isRealtime: false,
+            directionId: null,
           },
         ],
       }
@@ -356,7 +482,9 @@ describe("ScheduleGateway", () => {
             headsign: "Destination",
             arrivalTime: Date.now() / 1000 + 600,
             departureTime: Date.now() / 1000 + 630,
+            vehicle: null,
             isRealtime: false,
+            directionId: null,
           },
         ],
       }
@@ -389,9 +517,18 @@ describe("ScheduleGateway", () => {
         emittedEvents.push(event)
       })
 
-      // Initial schedule event should be emitted immediately
+      // Immediate heartbeat on connect
       expect(emittedEvents.length).toBe(1)
       expect(emittedEvents[0]).toEqual({
+        event: "heartbeat",
+        data: null,
+      })
+
+      // First schedule event after the grace period
+      await waitForGracePeriod()
+
+      expect(emittedEvents.length).toBe(2)
+      expect(emittedEvents[1]).toEqual({
         event: "schedule",
         data: mockScheduleUpdate1,
       })
@@ -400,8 +537,8 @@ describe("ScheduleGateway", () => {
       await vi.advanceTimersByTimeAsync(ms("15s"))
 
       // Should have a new schedule event
-      expect(emittedEvents.length).toBe(2)
-      expect(emittedEvents[1]).toEqual({
+      expect(emittedEvents.length).toBe(3)
+      expect(emittedEvents[2]).toEqual({
         event: "schedule",
         data: mockScheduleUpdate2,
       })
@@ -410,8 +547,8 @@ describe("ScheduleGateway", () => {
       await vi.advanceTimersByTimeAsync(ms("15s"))
 
       // Should have heartbeat event
-      expect(emittedEvents.length).toBe(3)
-      expect(emittedEvents[2]).toEqual({
+      expect(emittedEvents.length).toBe(4)
+      expect(emittedEvents[3]).toEqual({
         event: "heartbeat",
         data: null,
       })
@@ -437,16 +574,21 @@ describe("ScheduleGateway", () => {
       )
 
       // Act
+      const emittedEvents: any[] = []
       const result$ = gateway.subscribeToSchedule(dto, mockClient)
-
-      // Get the first emitted value
-      const firstEvent = await firstValueFrom(result$)
-
-      // Assert
-      expect(firstEvent).toEqual({
-        event: "schedule",
-        data: mockScheduleUpdate,
+      const subscription = result$.subscribe((event) => {
+        emittedEvents.push(event)
       })
+
+      await waitForGracePeriod()
+
+      // Assert: an immediate heartbeat followed by the schedule update
+      expect(emittedEvents).toEqual([
+        { event: "heartbeat", data: null },
+        { event: "schedule", data: mockScheduleUpdate },
+      ])
+
+      subscription.unsubscribe()
     })
   })
 })

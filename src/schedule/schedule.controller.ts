@@ -12,6 +12,8 @@ import {
   ApiParam,
   ApiProperty,
 } from "@nestjs/swagger"
+import { FeedService } from "src/modules/feed/feed.service"
+import { ScheduleMetricsService } from "./schedule-metrics.service"
 import { ScheduleService } from "./schedule.service"
 
 export class TripDto {
@@ -68,6 +70,14 @@ export class TripDto {
 
   @ApiProperty({
     required: true,
+    nullable: true,
+    description: "The direction ID for the trip, if available",
+    example: "0",
+  })
+  directionId!: string | null
+
+  @ApiProperty({
+    required: true,
     description: "The arrival time of the trip at the stop in Unix time",
     example: 1619029200,
   })
@@ -79,6 +89,15 @@ export class TripDto {
     example: 1619029200,
   })
   departureTime!: number
+
+  @ApiProperty({
+    required: true,
+    nullable: true,
+    description:
+      "The ID of the vehicle operating the trip, if real-time data is available",
+    example: "320",
+  })
+  vehicle!: string | null
 
   @ApiProperty({
     required: true,
@@ -100,7 +119,11 @@ export class ScheduleDto {
 
 @Controller("schedule")
 export class ScheduleController {
-  constructor(private readonly scheduleService: ScheduleService) {}
+  constructor(
+    private readonly scheduleService: ScheduleService,
+    private readonly feedService: FeedService,
+    private readonly metricsService: ScheduleMetricsService,
+  ) {}
 
   @Get(":routeStopPairs")
   @ApiOperation({

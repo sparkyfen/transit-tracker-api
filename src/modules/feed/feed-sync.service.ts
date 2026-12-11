@@ -4,16 +4,35 @@ import { SchedulerRegistry } from "@nestjs/schedule"
 import * as Sentry from "@sentry/node"
 import { CronJob, validateCronExpression } from "cron"
 import { exec } from "node:child_process"
-import { FeedService } from "./feed.service"
+import { env } from "src/env"
 import { FeedCacheGeneration } from "../cache/feed-cache-generation.service"
+import { FeedService } from "./feed.service"
 
 export interface SyncFeedOptions {
   force?: boolean
   feedCodes?: string[]
 }
 
+export interface FeedSyncErrorEvent {
+  message: string
+  stack: string
+  sentryId: string
+}
+
+export interface FeedSyncWarnEvent {
+  feedCode: string
+  message: string
+  stack: string
+  sentryId: string
+}
+
 @Injectable()
 export class FeedSyncService implements OnModuleInit {
+  public static readonly StartEvent = "feed.sync.start"
+  public static readonly ErrorEvent = "feed.sync.error"
+  public static readonly WarnEvent = "feed.sync.warn"
+  public static readonly CompletedEvent = "feed.sync.completed"
+
   private readonly logger = new Logger(FeedSyncService.name)
 
   constructor(
@@ -28,14 +47,13 @@ export class FeedSyncService implements OnModuleInit {
   }
 
   private scheduleSyncJob() {
-    if (!process.env.FEED_SYNC_SCHEDULE) {
+    const scheduleCron = env.string("FEED_SYNC_SCHEDULE")
+    if (!scheduleCron) {
       this.logger.log(
         "No FEED_SYNC_SCHEDULE environment variable provided; feeds will not automatically sync",
       )
       return
     }
-
-    const scheduleCron = process.env.FEED_SYNC_SCHEDULE
 
     const validation = validateCronExpression(scheduleCron)
     if (!validation.valid) {
@@ -60,17 +78,18 @@ export class FeedSyncService implements OnModuleInit {
   }
 
   async syncAllFeeds(options: SyncFeedOptions = {}) {
-    this.eventEmitter.emit("feed.sync.start")
+    this.eventEmitter.emit(FeedSyncService.StartEvent)
 
     this.logger.log("Running sync of all feeds")
 
-    if (process.env.PRE_IMPORT_HOOK) {
-      this.logger.log(`Running pre-import hook: ${process.env.PRE_IMPORT_HOOK}`)
+    const preImportHook = env.string("PRE_IMPORT_HOOK")
+    if (preImportHook) {
+      this.logger.log(`Running pre-import hook: ${preImportHook}`)
 
       try {
-        await this.runScript(process.env.PRE_IMPORT_HOOK)
+        await this.runScript(preImportHook)
       } catch (e: any) {
-        Sentry.captureException(e, {
+        const sentryId = Sentry.captureException(e, {
           level: "fatal",
           tags: {
             module: "feed-sync",
@@ -78,10 +97,11 @@ export class FeedSyncService implements OnModuleInit {
           },
         })
 
-        this.eventEmitter.emit("feed.sync.error", {
+        this.eventEmitter.emit(FeedSyncService.ErrorEvent, {
           message: `Pre-import hook failed: ${e.message}`,
           stack: e.stack,
-        })
+          sentryId,
+        } satisfies FeedSyncErrorEvent)
 
         this.logger.error(`Pre-import hook failed: ${e.message}`, e.stack)
         return
@@ -114,7 +134,7 @@ export class FeedSyncService implements OnModuleInit {
           this.logger.log(`Retired cached data for feed "${feedCode}"`)
         }
       } catch (e: any) {
-        Sentry.captureException(e, {
+        const sentryId = Sentry.captureException(e, {
           level: "warning",
           tags: {
             module: "feed-sync",
@@ -123,11 +143,12 @@ export class FeedSyncService implements OnModuleInit {
           },
         })
 
-        this.eventEmitter.emit("feed.sync.warn", {
+        this.eventEmitter.emit(FeedSyncService.WarnEvent, {
           feedCode,
           message: e.message,
           stack: e.stack,
-        })
+          sentryId,
+        } satisfies FeedSyncWarnEvent)
 
         this.logger.warn(
           `Sync of feed "${feedCode}" failed: ${e.message}\n${e.stack}`,
@@ -135,15 +156,14 @@ export class FeedSyncService implements OnModuleInit {
       }
     }
 
-    if (process.env.POST_IMPORT_HOOK) {
-      this.logger.log(
-        `Running post-import hook: ${process.env.POST_IMPORT_HOOK}`,
-      )
+    const postImportHook = env.string("POST_IMPORT_HOOK")
+    if (postImportHook) {
+      this.logger.log(`Running post-import hook: ${postImportHook}`)
 
       try {
-        await this.runScript(process.env.POST_IMPORT_HOOK)
+        await this.runScript(postImportHook)
       } catch (e: any) {
-        Sentry.captureException(e, {
+        const sentryId = Sentry.captureException(e, {
           level: "fatal",
           tags: {
             module: "feed-sync",
@@ -151,10 +171,11 @@ export class FeedSyncService implements OnModuleInit {
           },
         })
 
-        this.eventEmitter.emit("feed.sync.error", {
+        this.eventEmitter.emit(FeedSyncService.ErrorEvent, {
           message: `Post-import hook failed: ${e.message}`,
           stack: e.stack,
-        })
+          sentryId,
+        } satisfies FeedSyncErrorEvent)
 
         this.logger.error(`Post-import hook failed: ${e.message}`, e.stack)
         return
@@ -163,12 +184,12 @@ export class FeedSyncService implements OnModuleInit {
 
     this.logger.log("Sync of all feeds completed")
 
-    this.eventEmitter.emit("feed.sync.completed")
+    this.eventEmitter.emit(FeedSyncService.CompletedEvent)
   }
 
   private async runScript(script: string) {
     return new Promise((resolve, reject) => {
-      const scriptProcess = exec(script, (error, stdout, _) => {
+      const scriptProcess = exec(script, (error, stdout) => {
         if (error) {
           return reject(error)
         }

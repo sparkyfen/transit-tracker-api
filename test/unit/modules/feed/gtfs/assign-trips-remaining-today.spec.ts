@@ -8,10 +8,12 @@ function makeTripStop(routeId: string, stopId: string, n: number): TripStop {
     stopId,
     routeName: routeId,
     routeColor: null,
+    directionId: null,
     headsign: "",
     stopName: stopId,
     arrivalTime: new Date(Date.now() + n * 60000),
     departureTime: new Date(Date.now() + n * 60000),
+    vehicle: null,
     isRealtime: false,
   }
 }
@@ -69,11 +71,7 @@ describe("assignTripsRemainingToday", () => {
       makeTripStop("r1", "s1", 1),
       makeTripStop("r1", "s1", 2),
     ]
-    const keys = [
-      "r1|s1|20260505",
-      "r1|s1|20260505",
-      "r1|s1|20260506",
-    ]
+    const keys = ["r1|s1|20260505", "r1|s1|20260505", "r1|s1|20260506"]
 
     assignTripsRemainingToday(trips, keys)
 

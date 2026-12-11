@@ -1,13 +1,14 @@
 import {
-  forwardRef,
   Inject,
   Injectable,
   OnApplicationShutdown,
   Scope,
 } from "@nestjs/common"
-import { REQUEST } from "@nestjs/core"
+import { Counter, Histogram } from "@opentelemetry/api"
 import { IDatabaseConnection } from "@pgtyped/runtime"
+import { MetricService } from "nestjs-otel"
 import { Pool, PoolClient } from "pg"
+import { FEED_CONTEXT } from "../../feed-context"
 import type { FeedContext } from "../../interfaces/feed-provider.interface"
 import { PG_POOL } from "./const"
 
@@ -28,16 +29,34 @@ export class GtfsDbService
   implements IDatabaseConnection, OnApplicationShutdown
 {
   private readonly feedCode: string
+  private readonly queryCounter: Counter
+  private readonly queryDuration: Histogram
 
   constructor(
-    @Inject(forwardRef(() => PG_POOL)) private readonly pool: Pool,
-    @Inject(REQUEST) { feedCode }: FeedContext,
+    @Inject(PG_POOL) private readonly pool: Pool,
+    @Inject(FEED_CONTEXT) { feedCode }: FeedContext,
+    private readonly metricService: MetricService,
   ) {
     this.feedCode = feedCode
+
+    this.queryCounter = this.metricService.getCounter("gtfs_db_query_count", {
+      description: "Total number of GTFS DB queries executed per feed",
+      unit: "queries",
+    })
+
+    this.queryDuration = this.metricService.getHistogram(
+      "gtfs_db_query_duration",
+      {
+        description: "Duration of GTFS DB queries executed per feed",
+        unit: "ms",
+      },
+    )
   }
 
   async onApplicationShutdown() {
-    await this.pool.end()
+    if (!this.pool.ending && !this.pool.ended) {
+      await this.pool.end()
+    }
   }
 
   async tx<T>(fn: (client: PoolClient) => Promise<T>): Promise<T> {
@@ -45,8 +64,6 @@ export class GtfsDbService
 
     try {
       await client.query("BEGIN")
-      await client.query("SET LOCAL ROLE gtfs")
-      await client.query(`SET LOCAL app.current_feed = '${this.feedCode}'`)
       const result = await fn(client)
       await client.query("COMMIT")
       return result
@@ -70,9 +87,15 @@ export class GtfsDbService
       query = query.replaceAll(`"${table}"`, `"${table}__${this.feedCode}"`)
     }
 
-    return this.tx(
-      async (client) => client.query(query, bindings) as Promise<any>,
-    )
+    this.queryCounter.add(1, { feed_code: this.feedCode })
+
+    const start = performance.now()
+    const result = await (this.pool.query(query, bindings) as Promise<any>)
+
+    const duration = performance.now() - start
+    this.queryDuration.record(duration, { feed_code: this.feedCode })
+
+    return result
   }
 
   obtainConnection(): Promise<PoolClient> {

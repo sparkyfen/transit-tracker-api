@@ -20,7 +20,9 @@ describe("FeedCacheService cache generation", () => {
       }),
     }
 
-    const service = Object.create(FeedCacheService.prototype) as FeedCacheService
+    const service = Object.create(
+      FeedCacheService.prototype,
+    ) as FeedCacheService
     Object.assign(service, {
       cacheManager,
       feedCode,

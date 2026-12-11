@@ -1,10 +1,13 @@
 import { Injectable, Logger } from "@nestjs/common"
-import axios from "axios"
+import { createWriteStream } from "fs"
+import fs from "fs/promises"
 import { tmpdir } from "node:os"
 import path from "node:path"
-import { rimraf } from "rimraf"
+import { Readable } from "node:stream"
+import { pipeline } from "node:stream/promises"
 import * as unzipper from "unzipper"
 import { FetchConfig } from "../config"
+import { EmptyResponseBodyError, UpstreamHttpError } from "../gtfs.errors"
 
 @Injectable()
 export class ZipFileService {
@@ -41,35 +44,68 @@ export class ZipFileService {
       const archive = await unzipper.Open.file(subZipFilePath)
       await archive.extract({ path: destinationPath })
 
-      await rimraf(parentZipTempPath)
+      await fs.rm(parentZipTempPath, { recursive: true, force: true })
 
       return
     }
 
-    await axios({
-      url: url.toString(),
-      method: "get",
-      responseType: "stream",
-      responseEncoding: "binary",
+    const response = await fetch(url, {
+      method: "GET",
       headers: resource.headers,
-    }).then((response) => {
-      const extractor = unzipper.Extract({ path: destinationPath })
-      return new Promise<typeof response>((resolve, reject) => {
-        response.data.pipe(extractor)
-
-        let error: any = null
-        extractor.on("error", (err) => {
-          error = err
-          extractor.end()
-          reject(err)
-        })
-
-        extractor.on("close", () => {
-          if (!error) {
-            resolve(response)
-          }
-        })
-      })
     })
+
+    if (!response.ok) {
+      throw new UpstreamHttpError(
+        "GET",
+        response.url,
+        response.status,
+        response.statusText,
+      )
+    }
+
+    if (!response.body) {
+      throw new EmptyResponseBodyError()
+    }
+
+    const zipTempPath = path.join(
+      tmpdir(),
+      `gtfs-zip-${Date.now()}-${Math.random().toString(36).substring(2, 15)}.zip`,
+    )
+
+    try {
+      await pipeline(
+        Readable.fromWeb(response.body as any),
+        createWriteStream(zipTempPath),
+      )
+
+      const archive = await unzipper.Open.file(zipTempPath)
+      await archive.extract({ path: destinationPath })
+    } finally {
+      await fs.rm(zipTempPath, { force: true })
+    }
+
+    await this.flattenDirectory(destinationPath)
+  }
+
+  private async flattenDirectory(directory: string): Promise<void> {
+    const subdirs = await fs.readdir(directory, {
+      withFileTypes: true,
+      recursive: false,
+    })
+
+    if (subdirs.length === 1 && subdirs[0].isDirectory()) {
+      const dirName = subdirs[0].name
+
+      this.logger.log(
+        `Found single directory "${dirName}" in zip, flattening...`,
+      )
+
+      const singleDir = path.join(directory, dirName)
+      const files = await fs.readdir(singleDir)
+      for (const file of files) {
+        await fs.rename(path.join(singleDir, file), path.join(directory, file))
+      }
+      await fs.rmdir(singleDir)
+    }
   }
 }

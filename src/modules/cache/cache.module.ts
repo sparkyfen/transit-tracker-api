@@ -1,9 +1,19 @@
 import KeyvRedis from "@keyv/redis"
-import { Global, Module } from "@nestjs/common"
+import {
+  Global,
+  Inject,
+  Module,
+  OnApplicationShutdown,
+  Optional,
+} from "@nestjs/common"
 import { Cacheable, createKeyv as createKeyvMemory } from "cacheable"
+import Redis from "ioredis"
 import Keyv from "keyv"
 import ms from "ms"
+import { env } from "src/env"
 import { FeedCacheGeneration } from "./feed-cache-generation.service"
+
+export const REDIS_CLIENT = Symbol("REDIS_CLIENT")
 
 @Global()
 @Module({
@@ -13,22 +23,40 @@ import { FeedCacheGeneration } from "./feed-cache-generation.service"
       useFactory: () =>
         new Cacheable({
           primary: createKeyvMemory({
-            lruSize: 1000,
+            useClone: false,
+            lruSize: env.int("LRU_CACHE_SIZE", 1000),
             checkInterval: ms("15m"),
           }),
-          secondary: process.env.REDIS_URL
+          secondary: env.string("REDIS_URL")
             ? new Keyv({
                 serialize: JSON.stringify,
                 deserialize: JSON.parse,
-                store: new KeyvRedis(process.env.REDIS_URL, {
+                store: new KeyvRedis(env.string("REDIS_URL"), {
                   namespace: "cache",
                 }),
               })
             : undefined,
         }),
     },
+    {
+      provide: REDIS_CLIENT,
+      useFactory: () => {
+        const redisUrl = env.string("REDIS_URL")
+        return redisUrl ? new Redis(redisUrl) : undefined
+      },
+    },
     FeedCacheGeneration,
   ],
-  exports: [Cacheable, FeedCacheGeneration],
+  exports: [Cacheable, REDIS_CLIENT, FeedCacheGeneration],
 })
-export class CacheModule {}
+export class CacheModule implements OnApplicationShutdown {
+  constructor(
+    private readonly cacheable: Cacheable,
+    @Inject(REDIS_CLIENT) @Optional() private readonly redis?: Redis,
+  ) {}
+
+  async onApplicationShutdown() {
+    await this.cacheable.disconnect()
+    await this.redis?.quit()
+  }
+}

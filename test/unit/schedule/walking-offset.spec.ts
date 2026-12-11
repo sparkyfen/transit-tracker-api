@@ -8,7 +8,7 @@ describe("walkingOffsetSecondsForStop", () => {
 
   it("returns a negative value (subtracts from arrival)", () => {
     const sign = { lat: 47.614593, lon: -122.317244 } // Capitol Hill area
-    const stop = { lat: 47.620, lon: -122.320 } // ~700m away
+    const stop = { lat: 47.62, lon: -122.32 } // ~700m away
     expect(walkingOffsetSecondsForStop(sign, stop)).toBeLessThan(0)
   })
 

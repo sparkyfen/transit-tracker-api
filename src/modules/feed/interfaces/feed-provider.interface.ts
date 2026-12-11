@@ -1,4 +1,5 @@
 import { BBox } from "geojson"
+import { DeepReadonly } from "ts-essentials"
 
 export interface RouteAtStop {
   routeId: string
@@ -13,12 +14,14 @@ export interface TripStop {
   routeColor: string | null
   stopName: string
   headsign: string
+  directionId: string | null
   arrivalTime: Date
   departureTime: Date
+  vehicle: string | null
   isRealtime: boolean
-  remainingTrips?: number  // Number of trips remaining after this one for the same route/stop today
-  tripsRemainingToday?: number  // Trips remaining for the rest of the GTFS service day for the same route/stop. Set by GTFS-static providers; undefined when only realtime data is available.
-  delaySeconds?: number  // Seconds the realtime prediction differs from the static schedule. Positive = late, negative = early. Undefined when no realtime data is available.
+  remainingTrips?: number // Number of trips remaining after this one for the same route/stop today
+  tripsRemainingToday?: number // Trips remaining for the rest of the GTFS service day for the same route/stop. Set by GTFS-static providers; undefined when only realtime data is available.
+  delaySeconds?: number // Seconds the realtime prediction differs from the static schedule. Positive = late, negative = early. Undefined when no realtime data is available.
 }
 
 export interface Stop {
@@ -33,7 +36,7 @@ export interface StopRoute {
   routeId: string
   name: string
   color: string | null
-  headsigns: string[]
+  headsigns: readonly string[]
 }
 
 export interface FeedContext<TConfig = unknown> {
@@ -55,10 +58,14 @@ export interface FeedProvider {
 
   getUpcomingTripsForRoutesAtStops(routes: RouteAtStop[]): Promise<TripStop[]>
 
-  listStops?(): Promise<Stop[]>
-  getStop(stopId: string): Promise<Stop>
-  getRoutesForStop(stopId: string): Promise<StopRoute[]>
-  getStopsInArea(bbox: BBox): Promise<Stop[]>
+  listStops?(): Promise<ReadonlyArray<DeepReadonly<Stop>>>
 
-  getAgencyBounds?(): Promise<BBox>
+  /** @throws {StopNotFoundError} When no stop with that ID exists in the feed. */
+  getStop(stopId: string): Promise<DeepReadonly<Stop>>
+  getRoutesForStop(
+    stopId: string,
+  ): Promise<ReadonlyArray<DeepReadonly<StopRoute>>>
+  getStopsInArea(bbox: BBox): Promise<ReadonlyArray<DeepReadonly<Stop>>>
+
+  getAgencyBounds?(): Promise<DeepReadonly<BBox>>
 }
