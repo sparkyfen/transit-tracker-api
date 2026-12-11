@@ -100,3 +100,37 @@ describe("GtfsSyncService import", () => {
     })
   })
 })
+
+describe("GtfsSyncService createPartitions", () => {
+  // Every sync creates its feed's partitions, and the pool they come from is
+  // small and shared by every feed, so a failed CREATE must still give its
+  // connection back.
+  it("returns its connection to the pool when a CREATE fails", async () => {
+    let checkedOut = 0
+    const db = {
+      obtainConnection: async () => {
+        checkedOut++
+        return {
+          query: vi.fn().mockRejectedValue(new Error("connection terminated")),
+          release: () => {
+            checkedOut--
+          },
+        }
+      },
+    }
+    const logger = { setContext: vi.fn(), info: vi.fn(), warn: vi.fn() }
+    const service = new GtfsSyncService(
+      { feedCode: "test", config: {} } as any,
+      {} as any,
+      {} as any,
+      {} as any,
+      db as any,
+      logger as any,
+    )
+
+    await expect((service as any).createPartitions()).rejects.toThrow(
+      "connection terminated",
+    )
+    expect(checkedOut).toBe(0)
+  })
+})

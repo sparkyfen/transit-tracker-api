@@ -101,13 +101,15 @@ export class GtfsSyncService {
   private async createPartitions() {
     const conn = await this.db.obtainConnection()
 
-    for (const table of GTFS_TABLES) {
-      await conn.query(
-        `CREATE TABLE IF NOT EXISTS ${this.partitionOf(table)} PARTITION OF ${table} FOR VALUES IN ('${this.feedCode}')`,
-      )
+    try {
+      for (const table of GTFS_TABLES) {
+        await conn.query(
+          `CREATE TABLE IF NOT EXISTS ${this.partitionOf(table)} PARTITION OF ${table} FOR VALUES IN ('${this.feedCode}')`,
+        )
+      }
+    } finally {
+      conn.release()
     }
-
-    conn.release()
   }
 
   private async isResourceNewer({
