@@ -74,6 +74,19 @@ describe("FeedService", () => {
     expect(secondProvider).toBeInstanceOf(FakeFeedProvider2)
   })
 
+  it("should initialize each provider at startup", () => {
+    expect(firstProvider.initialized).toBe(true)
+  })
+
+  it("should keep a feed whose initialization fails", () => {
+    // FakeFeedProvider2.initialize rejects; startup must still finish and
+    // keep the feed.
+    expect(feedService.getAllFeedProviders()).toEqual({
+      first: firstProvider,
+      second: secondProvider,
+    })
+  })
+
   describe("getAllFeeds", () => {
     it("should return all feeds", () => {
       const feeds = feedService.getAllFeeds()
@@ -189,7 +202,14 @@ describe("FeedService", () => {
 
 @RegisterFeedProvider("fake")
 class FakeFeedProvider {
+  initialized = false
+
   constructor(@Inject(REQUEST) public readonly context: FeedContext<any>) {}
+
+  initialize(): Promise<void> {
+    this.initialized = true
+    return Promise.resolve()
+  }
 
   getAgencyBounds(): Promise<BBox> {
     return Promise.resolve([
@@ -202,6 +222,10 @@ class FakeFeedProvider {
 @RegisterFeedProvider("fake_two")
 class FakeFeedProvider2 {
   constructor(@Inject(REQUEST) public readonly context: FeedContext<any>) {}
+
+  initialize(): Promise<void> {
+    return Promise.reject(new Error("database unavailable"))
+  }
 
   getAgencyBounds(): Promise<BBox> {
     return Promise.resolve([

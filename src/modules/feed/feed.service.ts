@@ -145,6 +145,17 @@ export class FeedService implements OnModuleInit {
           }
 
           this.feedProviders.set(feedName, provider)
+
+          // A failure here leaves the feed in place: its queries fail as
+          // they did before, and the next sync tries again.
+          try {
+            await provider.initialize?.()
+          } catch (e: any) {
+            this.logger.warn(
+              `Could not initialize feed "${feedName}": ${e.message}`,
+            )
+          }
+
           break
         }
       }
