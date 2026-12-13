@@ -98,7 +98,7 @@ export class GtfsSyncService {
     return `"${table}__${this.feedCode}"`
   }
 
-  private async createPartitions() {
+  async createPartitions() {
     const conn = await this.db.obtainConnection()
 
     try {

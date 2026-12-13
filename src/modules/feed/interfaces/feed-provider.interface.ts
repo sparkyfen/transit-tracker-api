@@ -49,6 +49,12 @@ export interface SyncOptions {
 }
 
 export interface FeedProvider {
+  /**
+   * Runs once at startup, before the feed is queried. Prepares what queries
+   * need even if the feed has never synced, such as its storage.
+   */
+  initialize?(): Promise<void>
+
   /** Resolves true when the sync replaced the feed's data. */
   sync?(opts?: SyncOptions): Promise<boolean | void>
   getLastSync?(): Promise<Date | null>

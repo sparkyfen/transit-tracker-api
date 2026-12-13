@@ -73,6 +73,12 @@ export class GtfsService implements FeedProvider {
     return GtfsConfigSchema.parse(config)
   }
 
+  async initialize(): Promise<void> {
+    // GET /feeds queries every feed, so a feed that has never synced needs
+    // its (empty) tables from the start.
+    await this.syncService.createPartitions()
+  }
+
   async healthCheck(): Promise<void> {
     const result = await this.syncService.hasEverSynced()
     if (!result) {
