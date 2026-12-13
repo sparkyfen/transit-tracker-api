@@ -9,13 +9,8 @@ export class VacuumTablesPostProcessor implements SyncPostProcessor {
   async process(db: GtfsDbService, { feedCode }: FeedContext): Promise<void> {
     this.logger.log("Running VACUUM ANALYZE on partition tables...")
 
+    // The pool gives every connection an error listener (createGtfsPool).
     const connection = await db.obtainConnection()
-
-    connection.on("error", (err) => {
-      this.logger.warn(
-        `Error in database connection for vacuuming GTFS tables: ${err.message}`,
-      )
-    })
 
     try {
       for (const table of GTFS_TABLES) {
